@@ -1,0 +1,71 @@
+"""Group-relative advantage for MobileGym++ sessions (``--agentic-custom-advantage-path``).
+
+Relax calls ``compute_advantages`` once per complete Runtime Group (= one task's
+n_samples_per_prompt sessions) with ``[{export_name: metadata}, ...]``, one dict per session.
+Every export of a session carries the same trajectory ``outcome`` (0/1, or None on env_error).
+
+GRPO: z-score the outcomes of the valid sessions in the group and broadcast each session's
+value to all of its exports. Groups with fewer than two valid sessions, or all-0 / all-1
+groups, get advantage 0 (they are kept, not resampled: the KL term still applies). Sessions
+with env_error get 0 and are left out of the group statistics.
+
+MOBILEGYM_RUN_DIR set -> one row per group appended to ``<run_dir>/groups.jsonl``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _session_outcome(exports: dict[str, dict[str, Any]]) -> float | None:
+    outcomes = {metadata.get("outcome") for metadata in exports.values()}
+    if len(outcomes) != 1:
+        raise ValueError(f"exports of one session disagree on outcome: {sorted(map(str, outcomes))}")
+    outcome = outcomes.pop()
+    return None if outcome is None else float(outcome)
+
+
+def group_advantages(outcomes: list[float | None]) -> tuple[list[float], bool]:
+    valid = [value for value in outcomes if value is not None]
+    if len(valid) < 2:
+        return [0.0] * len(outcomes), False
+    mean = sum(valid) / len(valid)
+    std = (sum((value - mean) ** 2 for value in valid) / len(valid)) ** 0.5
+    if std < 1e-8:
+        return [0.0] * len(outcomes), False
+    return [0.0 if value is None else (value - mean) / (std + 1e-6) for value in outcomes], True
+
+
+def compute_advantages(sessions: list[dict[str, dict[str, Any]]]) -> list[dict[str, float]]:
+    if any(not exports for exports in sessions):
+        raise ValueError("every MobileGym session must export at least one committed turn")
+    outcomes = [_session_outcome(exports) for exports in sessions]
+    advantages, valid = group_advantages(outcomes)
+
+    run_dir = os.environ.get("MOBILEGYM_RUN_DIR", "").strip()
+    if run_dir:
+        first = next(iter(sessions[0].values()))
+        row = {
+            "run_id": os.environ.get("MOBILEGYM_RUN_ID", ""),
+            "task_id": first.get("task_id"),
+            "start_mode": first.get("start_mode", "original"),
+            "mode": first.get("rollout_mode", "train"),
+            "session_ids": [next(iter(exports.values())).get("session_id") for exports in sessions],
+            "rewards": outcomes,
+            "valid": valid,
+            "advantages": [round(value, 6) for value in advantages],
+            "exports": [len(exports) for exports in sessions],
+            "n_env_error": sum(value is None for value in outcomes),
+            "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        }
+        try:
+            with open(Path(run_dir) / "groups.jsonl", "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # diagnostics must never break a training step
+
+    return [{name: advantage for name in exports} for exports, advantage in zip(sessions, advantages)]

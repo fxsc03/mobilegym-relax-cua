@@ -1,0 +1,402 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import threading
+import time
+from argparse import Namespace
+from typing import Any, Dict, Optional
+
+import ray
+from fastapi import FastAPI
+from ray import serve
+
+from relax.components.background_loop import BackgroundLoopRunner
+from relax.components.base import Base
+from relax.distributed.coordination import PeerStepBarrier, RolloutOffloadBarrier
+from relax.distributed.ray.placement_group import allocate_train_group
+from relax.engine.sft.runtime import (
+    is_dpo_mode,
+    is_offline_mode,
+    sft_partition_ids,
+    sft_task_name,
+)
+from relax.utils.async_utils import run
+from relax.utils.opd.opd_utils import set_managed_opd_teacher_on_train_group
+from relax.utils.tq.lifecycle import attach_tq_client
+from relax.utils.training.intervals import should_save_checkpoint
+
+
+app = FastAPI()
+
+
+def _resolve_start_rollout_id(
+    configured_step: Optional[int],
+    backend_step: int,
+    *,
+    explicitly_set: bool,
+) -> int:
+    """Resolve the service step after the backend has loaded its checkpoint."""
+    if configured_step is None:
+        return backend_step
+    if not explicitly_set and configured_step == 0 and backend_step > 1:
+        return backend_step
+    return configured_step
+
+
+@serve.deployment(max_ongoing_requests=10, max_queued_requests=20)
+@serve.ingress(app)
+class Actor(Base):
+    """Actor service for training the policy model.
+
+    Supports two execution modes:
+    - fully_async: Asynchronous training without waiting for rollout data
+    - sync: Waits for rollout data before each training step
+    """
+
+    def __init__(
+        self,
+        healthy: Any,
+        pgs: Any,
+        num_gpus: int,
+        config: Namespace,
+        role: str,
+        runtime_env: dict = None,
+    ) -> None:
+        super().__init__()
+
+        self.config = config
+        self._lock = threading.RLock()
+        self.healthy = healthy
+        self.role = role
+        self.genrm_manager = None  # Set later via set_genrm_manager if genRM is enabled
+
+        # Threading primitives so the training loop doesn't block the Serve/FastAPI thread
+        self._stop_event = threading.Event()
+        self._loop_runner = BackgroundLoopRunner()
+
+        self.actor_model = allocate_train_group(args=config, num_gpus=num_gpus, pg=pgs, runtime_env=runtime_env)
+
+        self.data_system_client = attach_tq_client(
+            self.config.tq_config,
+            role=self.role,
+        )
+
+        self.steps = self.actor_model.init_and_wait(
+            config,
+            role=self.role,
+            with_ref=(
+                config.kl_coef != 0 or config.use_kl_loss or (is_dpo_mode(config) and not config.dpo_reference_free)
+            ),
+            with_opd_teacher=self.config.opd_teacher_load,
+        )
+
+        assert len(set(self.steps)) == 1
+        configured_step = self.config.start_rollout_id
+        self.config.start_rollout_id = _resolve_start_rollout_id(
+            configured_step,
+            self.steps[0],
+            explicitly_set=getattr(self.config, "_start_rollout_id_explicit", configured_step is not None),
+        )
+        if configured_step is not None and configured_step != self.config.start_rollout_id:
+            self._logger.warning(
+                "Checkpoint backend restored step %s; overriding auto-derived start_rollout_id=%s",
+                self.config.start_rollout_id,
+                configured_step,
+            )
+        self.step = self.config.start_rollout_id
+        self._logger.info(f"Actor initialized with starting step {self.step}")
+
+        # Wired by controller in colocate mode. In fully_async / hybrid both
+        # stay ``None`` and every barrier-guarded site short-circuits.
+        self._rollout_barrier: Optional[RolloutOffloadBarrier] = None
+        self._peer_barrier: Optional[PeerStepBarrier] = None
+
+    def set_rollout_manager(self, rollout_manager: Any) -> None:
+        """Set the rollout manager and initialize weights."""
+        self.rollout_manager = rollout_manager
+        self.actor_model.set_rollout_manager(self.rollout_manager)
+
+        # The backend owns sync and offload lifecycles. SFT syncs before predict.
+        if (not self.config.fully_async or self.config.hybrid) and not is_offline_mode(self.config):
+            self.actor_model.update_weights()
+
+    def set_barriers(
+        self,
+        *,
+        rollout: Optional[RolloutOffloadBarrier] = None,
+        peers: Optional[PeerStepBarrier] = None,
+    ) -> None:
+        self._rollout_barrier = rollout
+        self._peer_barrier = peers
+
+    def set_genrm_manager(self, genrm_manager: Any) -> None:
+        """Set the genRM manager(s) for coordinated offload/onload.
+
+        ``genrm_manager`` is a list of manager handles -- one per genRM
+        instance (a single-instance config still passes a one-element list). In
+        colocated mode, they are used to offload genRM engines before training
+        and onload them before rollout, since they share GPU resources.
+        """
+        self.genrm_manager = genrm_manager
+        self.actor_model.set_genrm_manager(self.genrm_manager)
+        self._logger.info("GenRM manager(s) set on Actor for coordinated offload/onload")
+
+    def set_teacher_manager(self, teacher_manager: Any) -> None:
+        """Set the managed OPD teacher manager for coordinated
+        offload/onload."""
+        set_managed_opd_teacher_on_train_group(self.actor_model, teacher_manager)
+        self._logger.info("Teacher manager set on Actor for coordinated offload/onload")
+
+    def update_weights_fully_async(
+        self,
+        rollout_only: bool = False,
+        actor_fwd_only: bool = False,
+        recovery_token: dict | None = None,
+    ) -> None:
+        from relax.utils.fault_events.receipts import emit_receipt
+
+        try:
+            self.actor_model.update_weights_fully_async(0, rollout_only=rollout_only, actor_fwd_only=actor_fwd_only)
+        except Exception:
+            emit_receipt(self, recovery_token, "actor_send", "failed")
+            raise
+        emit_receipt(self, recovery_token, "actor_send", "succeeded")
+
+    async def run(self) -> None:
+        await self._loop_runner.run(self._background_run, before_start=self._reset_consumption)
+
+    def _reset_consumption(self) -> None:
+        for partition_id in sft_partition_ids(self.config, self.step):
+            self.data_system_client.reset_consumption(
+                partition_id=partition_id,
+                task_name=sft_task_name(self.config, component="actor"),
+            )
+
+    def _background_run(self) -> None:
+        """The actual training loop running in a background thread.
+
+        This is a near-direct translation of the original run() logic but uses
+        thread-safe access to `self.step` and respects a stop event.
+        """
+
+        try:
+            while True:
+                if self._stop_event.is_set():
+                    break
+
+                with self._lock:
+                    local_step = self.step
+
+                if local_step >= self.config.num_rollout:
+                    self._logger.info("All training steps finished")
+                    break
+
+                if not self.config.fully_async and self.config.colocate and not self.config.debug_train_only:
+                    if not self._wait_for_rollout_data():
+                        continue
+
+                self._logger.info(f"Actor training step {local_step}/{self.config.num_rollout}")
+                did_train = self._execute_training()
+
+                self._logger.info(f"Actor training completed step {local_step}/{self.config.num_rollout}")
+
+                if did_train:
+                    for partition_id in sft_partition_ids(self.config, local_step):
+                        run(self.data_system_client.async_clear_partition(partition_id=partition_id))
+                    self._logger.info(f"Actor cleared data for step {local_step}/{self.config.num_rollout}")
+
+                try:
+                    self.healthy.update_heartbeat.remote("actor", local_step + 1)
+                except Exception:
+                    pass
+
+                # increment step with lock
+                with self._lock:
+                    self.step += 1
+
+        except Exception as e:
+            error_msg = f"Actor training failed at step {self.step}: {type(e).__name__}: {str(e)}"
+            self._logger.exception(error_msg)
+            try:
+                # Acknowledge the report before waiting for the supervisor. A failed
+                # report must not hide the original training exception.
+                ray.get(self.healthy.report_error.remote("actor", error_msg), timeout=30)
+            except Exception:
+                self._logger.exception("Failed to report actor training failure")
+                raise e
+            if getattr(self.config, "use_health_check", False):
+                # Keep run() pending until recovery stops/deletes this replica.
+                # Returning here races the health checker and reports false success.
+                self._stop_event.wait()
+            raise
+
+        # A requested stop is incomplete training, but not a health failure.
+        if self.step < self.config.num_rollout:
+            raise RuntimeError("Actor stopped before all training steps finished")
+
+    def _wait_for_rollout_data(self) -> bool:
+        """Wait for rollout data to be ready in async colocate mode.
+
+        Returns:
+            True if data is ready and training can proceed,
+            False if should continue waiting (caller should skip this iteration)
+        """
+        partition_list = run(self.data_system_client.async_get_partition_list())
+        if not partition_list or not all(
+            partition_id in partition_list for partition_id in sft_partition_ids(self.config, self.step)
+        ):
+            time.sleep(1)
+            return False
+
+        # Colocate: block until rollout(SGLang) has offloaded so wake_up/onload
+        # of actor weights doesn't collide with SGLang's static KV pool.
+        # Offline training skips the barrier. Only SFT can have a passive
+        # rollout server driven by /predict, with no async GPU contention.
+        if is_offline_mode(self.config):
+            return True
+        if self.config.offload_rollout and self._rollout_barrier is not None:
+            self._rollout_barrier.wait_offloaded_sync()
+
+        # PPO colocate: also block until critic has finished this round
+        # (sleep + step increment) so critic's resident weights are off the
+        # shared card before actor wakes up. Skip during critic-only warmup —
+        # ``_execute_training`` handles that case explicitly.
+        if (
+            self._peer_barrier is not None
+            and not self._peer_barrier.is_empty()
+            and self.step >= getattr(self.config, "num_critic_only_steps", 0)
+        ):
+            self._peer_barrier.wait_completed_round_sync(self.step)
+
+        return True
+
+    def _execute_training(self) -> bool:
+        """Execute training for the current step.
+
+        Handles critic-only phase, training method selection (sync vs async),
+        and model saving based on configuration.
+
+        Returns:
+            True when actor training ran and this service owns partition cleanup.
+        """
+        # Skip training during critic-only phase.
+        # But we still must trigger actor.update_weights: it is the only path
+        # that calls rollout_manager.onload_weights / onload_kv on SGLang.
+        # Without it, SGLang's resume_memory_occupation only remaps the weight
+        # region — the contents are uninitialized, so the next rollout's
+        # generate produces garbage tokens. The NCCL broadcast inside
+        # update_weights is what actually populates SGLang's weight memory
+        # (push is idempotent since actor didn't train, but not optional).
+        if self.step < self.config.num_critic_only_steps:
+            if (
+                getattr(self.config, "use_critic", False)
+                and getattr(self.config, "offload_rollout", False)
+                and (not self.config.fully_async or self.config.hybrid)
+            ):
+                # Wait for critic to finish this round before triggering
+                # update_weights, otherwise SGLang onload collides with
+                # critic still training on the same GPUs.
+                if self._peer_barrier is not None:
+                    self._peer_barrier.wait_completed_round_sync(self.step)
+                self.actor_model.update_weights()
+            return False
+
+        # Use appropriate training method based on mode
+        if self.config.hybrid:
+            # hybrid mode: actor handles ref/actor_fwd/adv internally
+            ray.get(self.actor_model.train_hybrid(self.step))
+        elif self.config.fully_async:
+            ray.get(self.actor_model.train_fully_async(self.step))
+            # Save model checkpoint if needed
+            self._maybe_save_model()
+        else:
+            ray.get(self.actor_model.async_train(self.step))
+        return True
+
+    def _maybe_save_model(self) -> None:
+        """Save model checkpoint if save interval is reached."""
+        if should_save_checkpoint(self.config, self.step + 1):
+            self.actor_model.save_model(self.step, force_sync=self.step + 1 == self.config.num_rollout)
+
+    def train(self, step: int, clear_data: bool = True) -> Dict[str, Any]:
+        """Execute a single training step (for external control).
+
+        This method is called by ServiceController/RLSP for fine-grained control.
+        It supports interactive debugging by allowing step-by-step execution.
+
+        Args:
+            step: The training step number to execute
+            clear_data: Whether to clear data partition after training (default: True)
+
+        Returns:
+            Dict containing training metrics and status
+        """
+        import time
+
+        self._logger.info(f"Actor.train called with step={step}, clear_data={clear_data}")
+        self.step = step
+
+        start_time = time.time()
+        metrics = {}
+
+        try:
+            # Check if rollout data is available for this step
+            partition_ids = sft_partition_ids(self.config, step)
+            partition_list = run(self.data_system_client.async_get_partition_list())
+
+            if partition_list is not None and all(partition_id in partition_list for partition_id in partition_ids):
+                self._logger.info(f"Data available for step {step}, executing training")
+
+                # Execute training
+                did_train = self._execute_training()
+
+                # Only clear partition data if clear_data is True
+                if clear_data and did_train:
+                    for partition_id in partition_ids:
+                        run(self.data_system_client.async_clear_partition(partition_id=partition_id))
+                    self._logger.info(f"Cleared data partitions: {partition_ids}")
+                elif clear_data:
+                    self._logger.info(f"Skipped clearing partitions after skipped actor step: {partition_ids}")
+                else:
+                    self._logger.info(f"Keeping data partitions (clear_data=False): {partition_ids}")
+
+                metrics["data_consumed"] = True
+                metrics["elapsed_time"] = time.time() - start_time
+                metrics["success"] = True
+            else:
+                self._logger.warning(f"No data available for step {step}, skipping training")
+                metrics["data_consumed"] = False
+                metrics["success"] = True
+                metrics["message"] = f"No data in partitions {partition_ids}"
+
+        except Exception as e:
+            self._logger.error(f"Training failed at step {step}: {e}")
+            metrics["success"] = False
+            metrics["error"] = str(e)
+
+        return metrics
+
+    async def stop(self) -> None:
+        """Signal the background training loop to stop and wait for the thread
+        to join.
+
+        This is optional but useful for graceful shutdown in tests or service
+        stops.
+        """
+        self._stop_event.set()
+        await self._loop_runner.join(timeout=5)
+
+    # --- HTTP endpoints for restart / recovery (bypass Ray Serve handle) ---
+
+    @app.get("/get_step")
+    def http_get_step(self) -> dict:
+        return {"step": self.get_step()}
+
+    @app.post("/set_step")
+    def http_set_step(self, step: int) -> dict:
+        self.set_step(step)
+        return {"status": "ok"}
+
+    @app.post("/stop_service")
+    async def http_stop(self) -> dict:
+        await self.stop()
+        return {"status": "ok"}

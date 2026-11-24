@@ -1,0 +1,21 @@
+# Copy to .cua-env and use absolute paths on the training machine.
+MODEL_DIR=/models
+MOBILEGYM_BASE_PYTHON=/opt/venv/bin/python3
+CUA_DATA_ARCHIVE=/data/mobilegym-relax-cua-data-20261124.tar.gz
+
+# Optional local CDN copy. If unset, setup downloads the published CDN archive.
+# MOBILEGYM_DATA_TARBALL=/data/mobilegym-data.tar.gz
+
+# Optional persistent paths and monitoring.
+# CUA_WORK_DIR=/data/mobilegym-work
+# RUNS_DIR=/data/mobilegym-runs
+# CKPT_ROOT=/data/mobilegym-checkpoints
+# USE_CLEARML=1
+# CLEARML_PROJECT=mobilegym-cua
+# CLEARML_CONFIG_FILE=/path/outside-the-repo/clearml.conf
+
+# Default plan uses 8 GPUs, TP4 training and TP2 sampling.
+# NUM_GPUS=8
+# MOBILEGYM_GATEWAY_PORT=4180
+# MOBILEGYM_POOL_COUNT=16
+# MOBILEGYM_RAY_PORT=8265

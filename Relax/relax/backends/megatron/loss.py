@@ -1,0 +1,2081 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+import math
+from argparse import Namespace
+from collections.abc import Callable, Iterator
+from functools import partial
+from typing import Any
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from megatron.core import mpu
+from torch.utils.checkpoint import checkpoint
+
+from relax.algorithms import get_algorithm
+from relax.algorithms.advantages import compute_advantages_and_returns as compute_advantages_and_returns_impl
+from relax.algorithms.policy import compute_policy_loss_for
+from relax.algorithms.spec import ALGORITHM_SPECS
+from relax.engine.sft.runtime import is_embedding_sft_mode, is_sft_mode
+from relax.utils.distributed_utils import distributed_masked_normalize, distributed_masked_whiten
+from relax.utils.env import Envs
+from relax.utils.misc import load_function
+from relax.utils.opd.opd_utils import (
+    apply_opd_to_advantages,
+    compute_opd_topk_log_probs,
+    compute_policy_opd_loss,
+    resolve_opd_gather_topk_token_ids,
+    validate_opd_topk_gather,
+)
+from relax.utils.replay import capture_hooks
+from relax.utils.training.data_fields import has_multimodal_inputs
+from relax.utils.training.dataset_metrics import dataset_loss_sums, finalize_dataset_loss_metrics
+from relax.utils.training.fused_ce import ce_implementation, te_cross_entropy
+from relax.utils.training.ppo_utils import (
+    calculate_log_probs_and_entropy,
+    compute_approx_kl,
+    compute_gspo_kl,
+    compute_opsm_mask,
+)
+from relax.utils.training.preference_utils import (
+    build_preference_pair_indices,
+    dpo_pair_loss,
+    dpo_rewards,
+    masked_sequence_sums,
+    preference_accuracy,
+    reward_model_pair_loss,
+    select_packed_sequence_scores,
+)
+from relax.utils.types import RolloutBatch
+
+from .cp_utils import (
+    all_gather_with_cp,
+    get_cp_local_loss_masks,
+    get_cp_local_num_tokens,
+    get_logits_and_tokens_offset_with_cp,
+    get_sum_of_sample_mean,
+    maybe_padded_total_lengths,
+    slice_log_prob_with_cp,
+)
+from .score_centering import (
+    align_score_centering_candidate_ids,
+    build_score_centering_context,
+    get_score_centering_batch,
+)
+
+
+def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
+    """Normalize all-reduced metric numerators without dividing by zero.
+
+    Per-token training can legitimately produce a batch with no effective loss
+    tokens (for example, all responses are empty or fully masked). Such a batch
+    has zero metric numerators and represents a no-signal step, so report
+    zeros. A nonzero numerator with a zero denominator indicates an
+    inconsistent reducer and must fail loudly.
+    """
+    if len(keys) + 1 != len(values):
+        raise ValueError(f"Expected one denominator plus {len(keys)} metric values, got {len(values)} values.")
+
+    denominator = values[0]
+    metrics = dict(zip(keys, values[1:], strict=True))
+    dataset_metrics = finalize_dataset_loss_metrics(metrics)
+    keys = list(metrics)
+    numerators = list(metrics.values())
+    if denominator == 0:
+        nonzero_keys = [key for key, value in zip(keys, numerators, strict=True) if value != 0]
+        if nonzero_keys:
+            raise RuntimeError(f"Zero loss-metric denominator with nonzero numerator(s): {nonzero_keys}.")
+        return {**dict.fromkeys(keys, 0.0), **dataset_metrics}
+
+    return {**{key: value / denominator for key, value in metrics.items()}, **dataset_metrics}
+
+
+def get_responses(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    pre_shifted_labels: list[torch.Tensor] | None = None,
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    cp_output_is_zigzag: bool = False,
+    apply_temperature: bool = True,
+    dynamic_cp_size: int | None = None,
+    dynamic_cp_rank: int | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample.
+
+    After squeezing batch dimension and applying temperature scaling, this
+    function extracts the logits and tokens corresponding to response segments
+    for each sample. When context parallelism is disabled, it slices directly
+    from the concatenated sequence. With context parallelism enabled, it
+    handles split sequences across ranks.
+
+    Args:
+        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, 1]`
+            (value). Raw Score Centering logits may use model precision.
+        args: Configuration containing `rollout_temperature` for scaling.
+        unconcat_tokens: List of token tensors (prompt+response) per sample.
+        total_lengths: Total sequence lengths (prompt+response) per sample.
+        response_lengths: Response segment lengths per sample.
+
+    Yields:
+        Tuple of `(logits_chunk, tokens_chunk)` where `logits_chunk` is shape
+        `[R, V]` (policy) or `[R, 1]` (value) and `tokens_chunk` is shape `[R]`
+        (1D int64), both aligned to response tokens for one sample.
+    """
+    qkv_format = args.qkv_format
+
+    # Score Centering and chunked SFT upcast only their scoring workspace.
+    algorithm = ALGORITHM_SPECS.get(getattr(args, "advantage_estimator", None))
+    raw_score_centering = (
+        not apply_temperature and algorithm is not None and algorithm.policy_loss_fn == "score_centering"
+    )
+    if raw_score_centering or (is_sft_mode(args) and getattr(args, "sft_chunked_logits", False)):
+        assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16), f"{logits.dtype}"
+    else:
+        assert logits.dtype == torch.float32, f"{logits.dtype}"
+    assert len(logits.shape) == 3, f"{logits.shape}"
+
+    if qkv_format == "thd":
+        assert logits.size(0) == 1, f"{logits.shape}"
+        logits = logits.squeeze(0)
+    else:
+        assert max_seq_lens is not None
+        logits = logits.view(-1, logits.size(-1))
+
+    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    end = 0
+    seq_start = 0
+    if pre_shifted_labels is not None and cp_size != 1:
+        raise ValueError("pre-shifted SFT labels currently require context_parallel_size=1")
+    if pre_shifted_labels is not None and len(pre_shifted_labels) != len(unconcat_tokens):
+        raise ValueError("pre-shifted labels must contain one tensor per sample")
+    for i, (tokens, total_length, response_length) in enumerate(
+        zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+    ):
+        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+        padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
+
+        if cp_size == 1:
+            if qkv_format == "bshd":
+                end = max_seq_len * i + total_length
+                start = end - response_length
+            else:
+                end += total_length
+                start = end - response_length
+            if response_length == total_length and response_length > 0:
+                if pre_shifted_labels is not None:
+                    labels = pre_shifted_labels[i]
+                    if labels.numel() != total_length:
+                        raise ValueError("pre-shifted labels must match total_length")
+                    logits_chunk = logits[start:end]
+                    tokens_chunk = labels.masked_fill(labels.eq(-100), 0)
+                else:
+                    # SFT branch; see relax.utils.sft_utils.compute_sft_response_chunk.
+                    from relax.utils.sft_utils import compute_sft_response_chunk
+
+                    logits_chunk, tokens_chunk = compute_sft_response_chunk(logits, tokens, start, end)
+            else:
+                logits_chunk = logits[start - 1 : end - 1]
+                tokens_chunk = tokens[total_length - response_length : total_length]
+        elif args.allgather_cp and not cp_output_is_zigzag:
+            # DSA: global concat then contiguous CP split. Each rank owns logits for
+            # global positions [chunk_start, chunk_end).
+            logits_local_len = logits.size(0)
+            cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
+            chunk_start = cp_rank * logits_local_len
+            chunk_end = chunk_start + logits_local_len
+
+            prompt_length = total_length - response_length
+            resp_token_start = seq_start + prompt_length
+            resp_token_end = seq_start + total_length
+            logit_global_start = resp_token_start - 1
+            logit_global_end = resp_token_end - 1
+
+            s = max(logit_global_start, chunk_start)
+            e = min(logit_global_end, chunk_end)
+            if e <= s:
+                logits_chunk = logits[0:0]
+                tokens_chunk = tokens[0:0]
+            else:
+                logits_chunk = logits[s - chunk_start : e - chunk_start]
+                tokens_chunk = tokens[(s + 1) - seq_start : (e + 1) - seq_start]
+            assert logits_chunk.size(0) == tokens_chunk.size(0), f"{logits_chunk.size(0)} vs {tokens_chunk.size(0)}"
+        else:
+            # TODO: this is super ugly... do better abstraction.
+            chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+                total_length,
+                response_length,
+                qkv_format,
+                max_seq_len,
+                padded_total_length,
+                dynamic_cp_size=dynamic_cp_size,
+                dynamic_cp_rank=dynamic_cp_rank,
+            )
+
+            logits_0, logits_1 = logits[end : end + chunk_size], logits[end + chunk_size : end + 2 * chunk_size]
+            end += 2 * chunk_size
+
+            logits_0 = logits_0[logits_offset[0][0] - chunks_offset[0][0] : logits_offset[0][1] - chunks_offset[0][0]]
+            tokens_0 = tokens[tokens_offset[0][0] : tokens_offset[0][1]]
+
+            logits_1 = logits_1[logits_offset[1][0] - chunks_offset[1][0] : logits_offset[1][1] - chunks_offset[1][0]]
+            tokens_1 = tokens[tokens_offset[1][0] : tokens_offset[1][1]]
+
+            assert logits_0.size(0) == tokens_0.size(0), f"{logits_0.size(0)} vs {tokens_0.size(0)}"
+            assert logits_1.size(0) == tokens_1.size(0), f"{logits_1.size(0)} vs {tokens_1.size(0)}"
+
+            if raw_score_centering:
+                # When the response intersects both local chunks, it covers
+                # the end of the first and the beginning of the second.
+                if logits_0.size(0) and logits_1.size(0):
+                    start = end - 2 * chunk_size + logits_offset[0][0] - chunks_offset[0][0]
+                    stop = end - chunk_size + logits_offset[1][1] - chunks_offset[1][0]
+                    logits_chunk = logits[start:stop]
+                else:
+                    logits_chunk = logits_0 if logits_0.size(0) else logits_1
+            else:
+                logits_chunk = torch.cat([logits_0, logits_1], dim=0)
+            tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
+
+        seq_start += total_length
+
+        # Apply temperature per-chunk instead of on the full [T, V] logits to avoid
+        # a single ~16GiB allocation that OOMs under fragmentation.
+        # Skipped when apply_temperature is False (value head: scalar predictions
+        # must not be temperature-scaled), and on the SFT chunked path where
+        # `logits_chunk` is hidden_states [R, H] not logits (that caller applies
+        # temperature on the real per-sub-chunk logits after lm_head instead).
+        if (
+            apply_temperature
+            and args.rollout_temperature != 1.0
+            and not (is_sft_mode(args) and getattr(args, "sft_chunked_logits", False))
+        ):
+            logits_chunk = logits_chunk / args.rollout_temperature
+
+        yield logits_chunk, tokens_chunk
+
+
+def _allgather_cp_redistribute(
+    res: dict[str, list[torch.Tensor]],
+    *,
+    logits: torch.Tensor,
+    args: Namespace,
+    total_lengths: list[int],
+    response_lengths: list[int],
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    dynamic_cp_size: int | None = None,
+    dynamic_cp_rank: int | None = None,
+) -> None:
+    """Redistribute response tensors from allgather-CP layout to zigzag ring-
+    attn layout.
+
+    After allgather context parallelism, each rank holds a contiguous chunk of
+    the global sequence.  This helper reconstructs per-sample full response
+    tensors via a differentiable all-reduce and re-slices them into the zigzag
+    CP pattern expected by downstream code.
+
+    The *res* dict is modified **in-place**.
+
+    Args:
+        res: Dict mapping metric names to lists of per-sample tensors.
+        logits: Model output used only to determine the local sequence length
+            (``logits.size(1)``).
+        args: Configuration (needs ``qkv_format``).
+        total_lengths: Total sequence lengths (prompt + response) per sample.
+        response_lengths: Response segment lengths per sample.
+        max_seq_lens: Optional padded max sequence lengths per sample.
+    """
+    cp_group = (
+        mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
+        if dynamic_cp_size is not None
+        else mpu.get_context_parallel_group()
+    )
+    cp_rank = dynamic_cp_rank if dynamic_cp_rank is not None else mpu.get_context_parallel_rank()
+
+    logits_local_len = logits.size(1)  # logits shape: [1, T_local, ...]
+    chunk_start = cp_rank * logits_local_len
+    chunk_end = chunk_start + logits_local_len
+
+    for key, values in res.items():
+        # Reconstruct full response tensors with each rank's contiguous contribution
+        full_resps = []
+        seq_start = 0
+        for value, total_length, response_length in zip(values, total_lengths, response_lengths, strict=False):
+            prompt_length = total_length - response_length
+            logit_global_start = seq_start + prompt_length - 1
+            logit_global_end = seq_start + total_length - 1
+
+            s = max(logit_global_start, chunk_start)
+            e = min(logit_global_end, chunk_end)
+
+            if e <= s:
+                # Pad the empty value itself to preserve its path to logits.
+                # Fresh zeros disconnect this CP rank from collective backward.
+                # Keep trailing top-k dimensions and detached/no-grad metrics.
+                padding = (0, 0) * (value.ndim - 1) + (0, response_length)
+                full_resp = F.pad(value, padding)
+            else:
+                resp_start = s - logit_global_start
+                resp_end = e - logit_global_start
+                padding = (0, 0) * (value.ndim - 1) + (resp_start, response_length - resp_end)
+                full_resp = F.pad(value, padding)
+
+            assert full_resp.size(0) == response_length, f"Expected {response_length}, got {full_resp.size(0)}"
+            full_resps.append(full_resp)
+            seq_start += total_length
+
+        # Single differentiable all-reduce to gather full response from all CP ranks
+        all_cat = torch.cat(full_resps, dim=0)
+        all_cat = dist.nn.all_reduce(all_cat, group=cp_group)
+
+        # Re-slice each sample into zigzag CP pattern
+        new_values = []
+        for idx, (full_resp, total_length, response_length) in enumerate(
+            zip(all_cat.split(response_lengths, dim=0), total_lengths, response_lengths, strict=False)
+        ):
+            max_seq_len = max_seq_lens[idx] if max_seq_lens is not None else None
+            padded_total_length = padded_total_lengths[idx] if padded_total_lengths is not None else None
+            new_values.append(
+                slice_log_prob_with_cp(
+                    full_resp,
+                    total_length,
+                    response_length,
+                    args.qkv_format,
+                    max_seq_len,
+                    padded_total_length,
+                    dynamic_cp_size=dynamic_cp_size,
+                    dynamic_cp_rank=dynamic_cp_rank,
+                )
+            )
+
+        res[key] = new_values
+
+
+def get_log_probs_and_entropy(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    pre_shifted_labels: list[torch.Tensor] | None = None,
+    with_entropy: bool = False,
+    with_topk: bool = False,
+    topk_k: int | None = None,
+    gather_topk_token_ids: list[torch.Tensor] | None = None,
+    non_loss_data: bool = True,
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    cp_output_is_zigzag: bool = False,
+    dynamic_cp_size: int | None = None,
+    dynamic_cp_rank: int | None = None,
+    lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None,
+    selective_logit_rows: list[tuple[int, torch.Tensor]] | None = None,
+    **_,
+) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
+    """Compute per-token log-probabilities (and optionally entropy) on
+    responses.
+
+    For each sample, extracts response-aligned logits and tokens, then computes
+    log-probabilities via softmax across the tensor-parallel group. Log-probs
+    are squeezed from `[R, 1]` to `[R]`. When entropy is requested only as a
+    metric (`entropy_coef == 0`), its backward activations are not retained.
+
+    Args:
+        logits: Policy logits with shape `[1, T, V]`. When ``lm_head_forward``
+            is provided this is instead per-sample hidden_states
+            `[B, S, H]` — see ``lm_head_forward`` below.
+        args: Configuration (temperature applied in `get_responses`).
+        unconcat_tokens: List of token tensors per sample.
+        total_lengths: Total sequence lengths per sample.
+        response_lengths: Response segment lengths per sample.
+        with_entropy: If True, include "entropy" key in result.
+        with_topk: If True, include per-sample student-side top-K *indices*
+            (selected from current logits via ``torch.topk``) in result key
+            ``"topk_token_ids"``. Used for diagnostic / membership metrics.
+        topk_k: Override for the K used by ``with_topk``; defaults to
+            ``args.opd_log_prob_top_k``.
+        gather_topk_token_ids: Optional list of per-sample ``[R, K]`` long
+            tensors (already CP-sliced by ``post_process_rollout_data``).
+            When provided, compute student's *current-step* log-probabilities
+            at exactly these K token ids per position via
+            :func:`compute_log_probs_on_topk_token_ids` (vocab-parallel
+            gather + cross-rank logsumexp, differentiable). The returned dict
+            gains key ``"topk_log_probs"`` mapping to list of ``[R, K]``
+            tensors with gradient flowing back to the policy.
+            Used by OPD-as-loss and score centering; IDs come from the saved
+            rollout candidates. SC also aligns candidate rows to contiguous
+            allgather-CP logits before scoring.
+        non_loss_data: Unused; kept for API compatibility.
+        lm_head_forward: If set, ``logits`` is actually hidden_states; we defer
+            the lm_head into this loss path and chunk the matmul at
+            ``args.sft_logits_chunk_size`` so the full ``[B, S, V/TP]`` logits
+            never materialize (SFT chunked path). Requires ``with_entropy=False``
+            and ``with_topk=False`` — chunked path has no full-vocab tensor to
+            derive entropy/top-k from.
+
+    Returns:
+        Tuple of:
+        - empty tensor (placeholder for loss-compatible API)
+        - Dict with key "log_probs" mapping to a list of `[R]` tensors per
+        sample. If `with_entropy` is True, also includes "entropy" key with
+        a list of `[R]` tensors. If `with_topk` is True, also includes
+        "topk_token_ids" key. If `gather_topk_token_ids` is provided, also
+        includes "topk_log_probs" key with list of `[R, K]` tensors.
+    """
+    assert non_loss_data
+
+    is_score_centering = (
+        getattr(args, "advantage_estimator", None) is not None
+        and get_algorithm(args.advantage_estimator).policy_loss_fn == "score_centering"
+    )
+    if not is_score_centering:
+        validate_opd_topk_gather(args, gather_topk_token_ids)
+    sc_cp_size = dynamic_cp_size
+    if is_score_centering and sc_cp_size is None:
+        sc_cp_size = mpu.get_context_parallel_world_size()
+    if is_score_centering and not cp_output_is_zigzag:
+        gather_topk_token_ids = align_score_centering_candidate_ids(
+            gather_topk_token_ids,
+            logits=logits,
+            args=args,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            max_seq_lens=max_seq_lens,
+            padded_total_lengths=padded_total_lengths,
+            dynamic_cp_size=dynamic_cp_size,
+            dynamic_cp_rank=dynamic_cp_rank,
+        )
+    if lm_head_forward is not None:
+        assert not with_entropy and not with_topk, (
+            "lm_head_forward chunked path doesn't materialize full vocab — entropy/topk unavailable."
+        )
+        unfused_wgrad = getattr(lm_head_forward, "_relax_unfused_head_wgrad", False)
+        if getattr(args, "recompute_loss_function", False) and not unfused_wgrad:
+            if not getattr(args, "recompute_loss_function_use_reentrant", True):
+                raise ValueError("Chunked SFT recomputation requires reentrant checkpointing to preserve main_grad")
+            if getattr(args, "overlap_grad_reduce", False) and not getattr(
+                lm_head_forward, "_relax_chunked_grad_overlap_safe", False
+            ):
+                raise ValueError("Chunked SFT recomputation requires deferred head-bucket sync for gradient overlap")
+            if getattr(args, "defer_embedding_wgrad_compute", False):
+                raise ValueError("Chunked SFT recomputation requires deferred embedding wgrad off")
+        sft_chunk_size = getattr(args, "sft_logits_chunk_size", 1024)
+        if sft_chunk_size <= 0:
+            sft_chunk_size = 1024
+    resolved_topk_k = topk_k if topk_k is not None else getattr(args, "opd_log_prob_top_k", 0)
+    tp_group = mpu.get_tensor_model_parallel_group()
+
+    def chunk_log_probs(hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        chunk_logits, _ = lm_head_forward(hidden)
+        if ce_implementation("LOGPROB") == "te":
+            if args.rollout_temperature != 1.0:
+                raise ValueError("TE logprob CE requires rollout_temperature=1")
+            return -te_cross_entropy(chunk_logits, targets.unsqueeze(1), tp_group).squeeze(1)
+        chunk_logits = chunk_logits.squeeze(1).float()
+        if args.rollout_temperature != 1.0:
+            chunk_logits = chunk_logits / args.rollout_temperature
+        chunk_log_prob, _ = calculate_log_probs_and_entropy(chunk_logits, targets, tp_group, with_entropy=False)
+        return chunk_log_prob.squeeze(-1)
+
+    # Keep entropy metrics, but skip saving entropy-backward activations when
+    # the entropy term cannot affect the loss.
+    with_entropy_grad = with_entropy and getattr(args, "entropy_coef", 0.0) != 0
+    log_probs_list = []
+    entropy_list = []
+    topk_token_ids_list = []
+    topk_log_probs_list: list[torch.Tensor] = []
+    responses = get_responses(
+        logits,
+        args=args,
+        unconcat_tokens=unconcat_tokens,
+        total_lengths=total_lengths,
+        response_lengths=response_lengths,
+        pre_shifted_labels=pre_shifted_labels,
+        max_seq_lens=max_seq_lens,
+        padded_total_lengths=padded_total_lengths,
+        cp_output_is_zigzag=cp_output_is_zigzag,
+        apply_temperature=not is_score_centering,
+        dynamic_cp_size=dynamic_cp_size,
+        dynamic_cp_rank=dynamic_cp_rank,
+    )
+    for sample_idx, (logits_chunk, tokens_chunk) in enumerate(() if is_score_centering else responses):
+        if lm_head_forward is not None:
+            full_rows = logits_chunk.size(0)
+            selected_rows = None
+            if Envs.RELAX_SFT_SELECTIVE_LOGITS and selective_logit_rows is not None:
+                cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+                if cp_size == 1:
+                    expected_rows, indices = selective_logit_rows[sample_idx]
+                    if expected_rows != full_rows:
+                        raise ValueError("Selective logits metadata does not match response length")
+                    # Keep the original head/collective path for all-zero masks.
+                    if 0 < indices.numel() < full_rows:
+                        selected_rows = indices
+                        logits_chunk = logits_chunk.index_select(0, indices)
+                        tokens_chunk = tokens_chunk.index_select(0, indices)
+
+            # Checkpoint the head and CE together. Chunking only the forward
+            # would still retain every chunk's full-vocabulary softmax until
+            # backward, using O(sequence * vocabulary / TP) activation memory.
+            chunk_lps: list[torch.Tensor] = []
+            for s in range(0, logits_chunk.size(0), sft_chunk_size):
+                e = min(s + sft_chunk_size, logits_chunk.size(0))
+                h_sub = logits_chunk[s:e].unsqueeze(1)  # [sub, 1, H]
+                fused_ce = getattr(lm_head_forward, "_relax_fused_linear_ce", None)
+                fused_losses = None
+                if fused_ce is not None and Envs.RELAX_SFT_FUSED_LINEAR_CE:
+                    fused_losses = fused_ce(h_sub, tokens_chunk[s:e], args.rollout_temperature)
+                if fused_losses is not None:
+                    # The fused Function retains no vocab activations and already
+                    # recomputes GEMM in backward. An outer checkpoint would
+                    # redundantly run another projection before that backward.
+                    log_prob_sub = -fused_losses.squeeze(-1)
+                elif getattr(args, "recompute_loss_function", False) and torch.is_grad_enabled():
+                    use_reentrant = not unfused_wgrad
+                    h_checkpoint = (
+                        h_sub.detach().requires_grad_(True) if use_reentrant and not h_sub.requires_grad else h_sub
+                    )
+                    log_prob_sub = checkpoint(
+                        chunk_log_probs, h_checkpoint, tokens_chunk[s:e], use_reentrant=use_reentrant
+                    )
+                else:
+                    log_prob_sub = chunk_log_probs(h_sub, tokens_chunk[s:e])
+                chunk_lps.append(log_prob_sub)
+            log_prob = (
+                torch.cat(chunk_lps, dim=0)
+                if chunk_lps
+                # Keep empty shards connected for CP collective backward, in fp32
+                # to match the non-empty log-probabilities.
+                else logits_chunk.float().sum(dim=-1)
+            )
+            if selected_rows is not None:
+                log_prob = log_prob.new_zeros(full_rows).index_copy(0, selected_rows, log_prob)
+            entropy = None
+        else:
+            log_prob, entropy = calculate_log_probs_and_entropy(
+                logits_chunk,
+                tokens_chunk,
+                tp_group,
+                with_entropy=with_entropy,
+                with_entropy_grad=with_entropy_grad,
+                chunk_size=args.log_probs_chunk_size,
+            )
+            log_prob = log_prob.squeeze(-1)
+
+        log_probs_list.append(log_prob)
+        entropy_list.append(entropy)
+
+        if with_topk:
+            k = min(max(int(resolved_topk_k), 1), int(logits_chunk.size(-1)))
+            topk_token_ids_list.append(torch.topk(logits_chunk, k=k, dim=-1).indices)
+
+        if gather_topk_token_ids is not None:
+            topk_log_probs_list.append(compute_opd_topk_log_probs(logits_chunk, gather_topk_token_ids, sample_idx))
+
+    if is_score_centering:
+        with torch.no_grad():
+            response_views = list(responses)
+        res = get_score_centering_batch(
+            logits,
+            response_views,
+            tp_group,
+            args=args,
+            candidate_ids=gather_topk_token_ids,
+            with_entropy=with_entropy,
+            with_topk=with_topk,
+            topk_k=resolved_topk_k,
+        )
+    else:
+        res = {"log_probs": log_probs_list}
+        if with_entropy:
+            res["entropy"] = entropy_list
+        if with_topk:
+            res["topk_token_ids"] = topk_token_ids_list
+        if gather_topk_token_ids is not None:
+            res["topk_log_probs"] = topk_log_probs_list
+
+    # we need to turn the all gather kv into zigzag ring attn kv. Guard on
+    # cp_world_size > 1 (matching the loss_function guard below): at CP=1 each
+    # rank already holds the full sequence and get_responses returned per-sample
+    # log_probs of length response_length, so redistribution is a no-op — and
+    # its prompt_length==0 (SFT) path would otherwise mis-pad the first sample
+    # by +1 (logit_global_start=-1 at seq_start=0).
+    if (
+        args.allgather_cp
+        and not cp_output_is_zigzag
+        and (sc_cp_size if is_score_centering else mpu.get_context_parallel_world_size()) > 1
+    ):
+        _allgather_cp_redistribute(
+            res,
+            logits=logits,
+            args=args,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            max_seq_lens=max_seq_lens,
+            padded_total_lengths=padded_total_lengths,
+            dynamic_cp_size=dynamic_cp_size if is_score_centering else None,
+            dynamic_cp_rank=dynamic_cp_rank if is_score_centering else None,
+        )
+
+    return torch.empty((0,), device=logits.device), res
+
+
+def get_values(
+    logits: torch.Tensor,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    with_entropy: bool = False,
+    non_loss_data: bool = True,
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    cp_output_is_zigzag: bool = False,
+    **_,
+) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
+    """Extract per-token value predictions over response tokens.
+
+    For each sample, extracts response-aligned chunks from the value head
+    output and squeezes the final dimension from `[R, 1]` to `[R]`.
+
+    Args:
+        logits: Value head output with shape `[1, T, 1]`.
+        args: Configuration passed to `get_responses`; temperature scaling is
+            disabled for value outputs.
+        unconcat_tokens: List of token tensors per sample.
+        total_lengths: Total sequence lengths per sample.
+        response_lengths: Response segment lengths per sample.
+        with_entropy: Unused; kept for signature compatibility.
+        non_loss_data: Unused; kept for signature compatibility.
+
+    Returns:
+        Tuple of:
+        - empty tensor (placeholder for loss-compatible API)
+        - Dict with key "values" mapping to a list of `[R]` value tensors
+        per sample.
+    """
+    value_list = []
+    for logits_chunk, _ in get_responses(
+        logits,
+        args=args,
+        unconcat_tokens=unconcat_tokens,
+        total_lengths=total_lengths,
+        response_lengths=response_lengths,
+        max_seq_lens=max_seq_lens,
+        padded_total_lengths=padded_total_lengths,
+        cp_output_is_zigzag=cp_output_is_zigzag,
+        apply_temperature=False,
+    ):
+        assert logits_chunk.size(-1) == 1, f"{logits_chunk.shape}"
+        value_list.append(logits_chunk.squeeze(-1))
+
+    res = {
+        "values": value_list,
+    }
+
+    if args.allgather_cp and not cp_output_is_zigzag and mpu.get_context_parallel_world_size() > 1:
+        _allgather_cp_redistribute(
+            res,
+            logits=logits,
+            args=args,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            max_seq_lens=max_seq_lens,
+            padded_total_lengths=padded_total_lengths,
+        )
+
+    return torch.empty((0,), device=logits.device), res
+
+
+def compute_advantages_and_returns(
+    args: Namespace, rollout_data: RolloutBatch, *, inline_log_probs: bool = False
+) -> None:
+    """Compute advantages and returns in-place based on
+    `args.advantage_estimator`.
+
+    This function extracts rewards, log-probs, values, and masks from
+    `rollout_data`, computes KL divergences, then dispatches to the estimator
+    named by `relax.algorithms.spec.ALGORITHM_SPECS[...].advantage_fn`. The
+    supported methods are whatever that registry holds -- deliberately not
+    listed here, because keeping algorithm names in prose is the duplication
+    the registry exists to remove. When `args.normalize_advantages` is True,
+    advantages are whitened across the data-parallel group using masked
+    statistics.
+
+    Early returns if both `log_probs` and `values` are None (intermediate
+    pipeline stages).
+
+    Args:
+        args: Configuration specifying estimator type, KL coefficient,
+            normalization settings, and other hyperparameters.
+        rollout_data: Dict containing input lists ("log_probs", "ref_log_probs",
+            "rewards", "values", "response_lengths", "loss_masks",
+            "total_lengths"). Modified in-place to add "advantages" and
+            "returns" keys, each mapping to lists of tensors per sample.
+    """
+    log_probs: list[torch.Tensor] = rollout_data.get("rollout_log_probs" if args.use_rollout_logprobs else "log_probs")
+    ref_log_probs: list[torch.Tensor] = rollout_data.get("ref_log_probs")
+    rewards: list[float] | list[torch.Tensor] = rollout_data.get("rewards")
+    values: None | list[torch.Tensor] = rollout_data.get("values")
+    response_lengths: list[int] = rollout_data.get("response_lengths")
+    loss_masks: list[torch.Tensor] = rollout_data.get("loss_masks")
+    total_lengths: list[int] = rollout_data.get("total_lengths")
+    max_seq_lens: list[int] | None = rollout_data.get("max_seq_lens", None)
+    padded_total_lengths: list[int] | None = maybe_padded_total_lengths(
+        total_lengths,
+        args.qkv_format,
+        getattr(args, "is_vl_model", False)
+        or has_multimodal_inputs(rollout_data.get("multimodal_train_inputs"))
+        or getattr(args, "uses_unsplit_forward", False),
+    )
+
+    # return when not the last pp stage.
+    if not mpu.is_pipeline_last_stage():
+        return
+
+    if args.kl_coef == 0 or not log_probs:
+        # when kl_coef is 0, we won't compute ref_log_prob
+        xs = log_probs if log_probs is not None else values
+        if xs is None and inline_log_probs and args.kl_coef == 0:
+            # Only shape/device are used. Sampling probabilities are never PPO old log-probs.
+            xs = rollout_data.get("rollout_log_probs")
+            if xs is None:
+                raise ValueError("Colocate true-on-policy GRPO requires rollout log-probs for zero-KL shapes.")
+        kl = [torch.zeros_like(x, dtype=torch.float32, device=x.device) for x in xs]
+    else:
+        kl = [
+            compute_approx_kl(
+                log_probs[i],
+                ref_log_probs[i],
+                kl_loss_type=args.kl_loss_type,
+            )
+            for i in range(len(log_probs))
+        ]
+
+    advantages, returns = compute_advantages_and_returns_impl(
+        args,
+        rewards=rewards,
+        kl=kl,
+        loss_masks=loss_masks,
+        response_lengths=response_lengths,
+        total_lengths=total_lengths,
+        values=values,
+        # Only this path can compute it: `maybe_padded_total_lengths` reads
+        # args.qkv_format plus the VL / unsplit-forward flags, which the
+        # Advantages deployment does not have. GAE needs it to slice CP shards
+        # at the padded offsets; omitting it does not raise, it reads the wrong
+        # token positions.
+        padded_total_lengths=padded_total_lengths,
+    )
+
+    # Optional pure OPD mode: remove all non-OPD reward contribution.
+    # This keeps only the OPD KL term injected below.
+    if args.use_opd and getattr(args, "opd_only_reward", False):
+        assert isinstance(advantages, list), f"Expected list advantages, got {type(advantages)}"
+        assert isinstance(returns, list), f"Expected list returns, got {type(returns)}"
+        advantages = [torch.zeros_like(a) for a in advantages]
+        returns = [torch.zeros_like(r) for r in returns]
+
+    # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
+    if args.use_opd:
+        apply_opd_to_advantages(args, rollout_data, advantages)
+
+    # TODO: OpenRLHF always does advantages normalization but veRL doesn't seem to do it.
+    if args.normalize_advantages:
+        all_advs = torch.cat(advantages)
+        # Under dynamic CP, rollout_data was merged back to full-length responses
+        # (dynamic_cp_merge_output), so advantages/masks are already full — use cp=1
+        # (no zig-zag chunking). The whitening stats are unchanged by the CP-group
+        # replication (uniform duplication doesn't move mean/std).
+        cp_size = 1 if getattr(args, "dynamic_context_parallel", False) else mpu.get_context_parallel_world_size()
+        if cp_size == 1:
+            all_masks = torch.cat(loss_masks)
+        else:
+            mask_chunks = []
+            for i in range(len(advantages)):
+                total_len = total_lengths[i]
+                response_len = response_lengths[i]
+                prompt_len = total_len - response_len
+                max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+                padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
+
+                _, _, _, token_offsets = get_logits_and_tokens_offset_with_cp(
+                    total_len, response_len, args.qkv_format, max_seq_len, padded_total_length
+                )
+
+                # Convert global offsets to response-space offsets
+                s0, e0 = token_offsets[0]
+                s1, e1 = token_offsets[1]
+                res_s0, res_e0 = max(0, s0 - prompt_len), max(0, e0 - prompt_len)
+                res_s1, res_e1 = max(0, s1 - prompt_len), max(0, e1 - prompt_len)
+
+                local_mask_parts = []
+                full_mask = loss_masks[i]
+                if res_e0 > res_s0:
+                    local_mask_parts.append(full_mask[res_s0:res_e0])
+                if res_e1 > res_s1:
+                    local_mask_parts.append(full_mask[res_s1:res_e1])
+
+                # Concatenate the parts to form the final mask chunk for this rank and this sequence
+                local_mask_chunk = (
+                    torch.cat(local_mask_parts)
+                    if local_mask_parts
+                    else torch.tensor([], device=all_advs.device, dtype=full_mask.dtype)
+                )
+                mask_chunks.append(local_mask_chunk)
+
+            all_masks = torch.cat(mask_chunks)
+
+        assert all_advs.size() == all_masks.size(), (
+            f"Shape mismatch before whitening: advantages {all_advs.size()}, masks {all_masks.size()}"
+        )
+        # Which normalisation to apply is declared by the algorithm registry.
+        # This used to be a set of estimator names maintained here and a second
+        # identical set in `policy_loss_function` below, which is exactly the
+        # kind of pair that drifts: the two have to stay in step because
+        # token-global normalisation is only correct together with the
+        # mask-safe reducer.
+        is_token_global = get_algorithm(args.advantage_estimator).advantage_normalization == "token_global"
+        if is_token_global or all_masks.numel() > 0:
+            dp_group = mpu.get_data_parallel_group()
+
+            if is_token_global:
+                whitened_advs_flat, raw_mean, raw_variance, valid_count = distributed_masked_normalize(
+                    all_advs,
+                    all_masks,
+                    process_group=dp_group,
+                )
+                variance_floor = torch.tensor(1e-8, device=raw_variance.device, dtype=raw_variance.dtype)
+                normalized_variance = raw_variance / torch.maximum(raw_variance, variance_floor)
+                num_samples = len(advantages)
+                raw_mean = raw_mean.detach()
+                raw_std = raw_variance.sqrt().detach()
+                normalized_mean = torch.zeros_like(raw_mean)
+                normalized_std = normalized_variance.sqrt().detach()
+                valid_count = valid_count.detach()
+                zero_variance = (raw_variance == 0).to(dtype=raw_variance.dtype).detach()
+                rollout_data["reinforce_pp_advantage_raw_mean"] = [raw_mean] * num_samples
+                rollout_data["reinforce_pp_advantage_raw_std"] = [raw_std] * num_samples
+                rollout_data["reinforce_pp_advantage_normalized_mean"] = [normalized_mean] * num_samples
+                rollout_data["reinforce_pp_advantage_normalized_std"] = [normalized_std] * num_samples
+                rollout_data["reinforce_pp_valid_token_count"] = [valid_count] * num_samples
+                rollout_data["reinforce_pp_zero_variance"] = [zero_variance] * num_samples
+            else:
+                whitened_advs_flat = distributed_masked_whiten(
+                    all_advs,
+                    all_masks,
+                    process_group=dp_group,
+                    shift_mean=True,
+                )
+            chunk_lengths = [chunk.size(0) for chunk in advantages]
+            advantages = list(torch.split(whitened_advs_flat, chunk_lengths))
+
+    rollout_data["advantages"] = advantages
+    rollout_data["returns"] = returns
+
+
+def vanilla_tis_function(
+    args,
+    *,
+    pg_loss: torch.Tensor,
+    train_log_probs: list[torch.Tensor],
+    rollout_log_probs: list[torch.Tensor],
+    loss_masks: list[torch.Tensor],
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
+    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
+    old_log_probs = torch.cat(train_log_probs, dim=0)
+
+    log_ratio = old_log_probs - rollout_log_probs
+    tis = torch.exp(log_ratio)
+    tis_abs = (tis - 1).abs()
+    tis_weights = torch.clamp(tis, min=args.tis_clip_low, max=args.tis_clip)
+    tis_clipfrac = (tis_weights != tis).float()
+    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
+    mismatch_k3_kl = tis - log_ratio - 1
+    mismatch_kl = -log_ratio
+    metrics = {
+        "tis": tis.clone().detach(),
+        "tis_clipfrac": tis_clipfrac.clone().detach(),
+        "tis_abs": tis_abs.clone().detach(),
+        "mismatch_kl": mismatch_kl.clone().detach(),
+        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
+    }
+    pg_loss = pg_loss * tis_weights
+    return pg_loss, loss_masks, metrics
+
+
+def icepop_function(
+    args,
+    *,
+    pg_loss: torch.Tensor,
+    train_log_probs: list[torch.Tensor],
+    rollout_log_probs: list[torch.Tensor],
+    loss_masks: list[torch.Tensor],
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
+    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
+    old_log_probs = torch.cat(train_log_probs, dim=0)
+
+    log_ratio = old_log_probs - rollout_log_probs
+    ice_ratio = torch.exp(log_ratio)
+    ice_abs = (ice_ratio - 1).abs()
+    ice_weight = torch.where(
+        (ice_ratio >= args.tis_clip_low) & (ice_ratio <= args.tis_clip), ice_ratio, torch.zeros_like(ice_ratio)
+    )
+    ice_clipfrac = (ice_weight != ice_ratio).float()
+    mismatch_k3_kl = ice_ratio - log_ratio - 1
+    mismatch_kl = -log_ratio
+    metrics = {
+        "tis": ice_ratio.clone().detach(),
+        "tis_clipfrac": ice_clipfrac.clone().detach(),
+        "tis_abs": ice_abs.clone().detach(),
+        "mismatch_kl": mismatch_kl.clone().detach(),
+        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
+    }
+    pg_loss = pg_loss * ice_weight
+    return pg_loss, loss_masks, metrics
+
+
+def _get_reinforce_plus_plus_mask_safe_reducer(
+    reducer: Callable[[torch.Tensor], torch.Tensor],
+    loss_masks: list[torch.Tensor],
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Exclude masked non-finite values before a REINFORCE++ reduction."""
+    flat_valid_mask = torch.cat([mask.reshape(-1) != 0 for mask in loss_masks], dim=0)
+
+    def reduce_valid_tokens(values: torch.Tensor) -> torch.Tensor:
+        valid_mask = flat_valid_mask.to(device=values.device)
+        if values.shape[0] != valid_mask.numel():
+            raise ValueError(
+                "REINFORCE++ reducer expected one value per response token, "
+                f"got {values.shape[0]} values for {valid_mask.numel()} mask elements."
+            )
+        safe_values = torch.where(valid_mask, values, torch.zeros_like(values))
+        return reducer(safe_values)
+
+    return reduce_valid_tokens
+
+
+def policy_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute policy loss (PPO/GSPO/SAPO) and metrics.
+
+    Computes current log-probabilities and entropy from model logits, then
+    calculates policy gradient loss. For GSPO, gathers full sequences via
+    context-parallel all-gather before computing per-sample KL. For SAPO,
+    uses soft gating instead of hard clipping. Optionally applies TIS
+    (Truncated Importance Sampling) correction and adds KL loss term if configured.
+
+    Args:
+        args: Configuration controlling advantage estimator, clipping thresholds,
+            entropy/KL coefficients, and TIS settings.
+        batch: Mini-batch containing "advantages", "log_probs" (old policy),
+            "unconcat_tokens", "response_lengths", "total_lengths", "loss_masks",
+            and optionally "ref_log_probs" and "rollout_log_probs".
+        logits: Policy logits with shape `[1, T, V]`.
+        sum_of_sample_mean: Reduction function that averages per-sample values.
+
+    Returns:
+        Tuple of `(loss, metrics)` where `loss` is a scalar tensor and `metrics`
+        is a dict containing detached scalars: "loss", "pg_loss",
+        "entropy_loss", "pg_clipfrac", "ppo_kl". Additional keys "kl_loss",
+        "tis", "ois", "tis_clipfrac" are included when the respective features
+        are enabled.
+    """
+    # OPD uses the original batch masks, even when TIS replaces the policy reducer below.
+    opd_metric_reducer = sum_of_sample_mean
+
+    if isinstance(batch["advantages"], list):
+        advantages = torch.cat(batch["advantages"], dim=0)
+    else:
+        advantages = batch["advantages"]
+
+    # Same registry field as `compute_advantages_and_returns` reads: the
+    # mask-safe reducer is the other half of token-global normalisation, not an
+    # independent choice.
+    algorithm = get_algorithm(args.advantage_estimator)
+    is_token_global = algorithm.advantage_normalization == "token_global"
+    is_score_centering = algorithm.policy_loss_fn == "score_centering"
+
+    if is_token_global:
+        sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(sum_of_sample_mean, batch["loss_masks"])
+
+    true_on_policy = getattr(args, "true_on_policy_mode", False)
+    # In true on-policy mode, actor_fwd is absent so batch["log_probs"] is missing;
+    # old_log_probs is derived inline from this forward (assigned after the pass below).
+    if not true_on_policy:
+        old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch["log_probs"]
+
+    response_lengths = batch["response_lengths"]
+    total_lengths = batch["total_lengths"]
+    max_seq_lens = batch.get("max_seq_lens", None)
+    padded_total_lengths = batch.get("padded_total_lengths", None)
+
+    _, log_probs_and_entropy = get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=total_lengths,
+        response_lengths=response_lengths,
+        with_entropy=True,
+        gather_topk_token_ids=(
+            batch["rollout_topk_token_ids"] if is_score_centering else resolve_opd_gather_topk_token_ids(args, batch)
+        ),
+        max_seq_lens=max_seq_lens,
+        padded_total_lengths=padded_total_lengths,
+        cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+    )
+
+    log_probs = log_probs_and_entropy["log_probs"]
+    if true_on_policy:
+        # Same weights + deterministic Megatron forward ⇒ old_log_probs == log_probs.
+        # Detaching makes ratio = exp(log_probs - log_probs.detach()) ≡ 1 with the
+        # gradient of log_probs flowing through pg_loss, recovering vanilla PG.
+        # TIS (which compares train-engine vs rollout-engine log_probs) still works
+        # because train_log_probs is numerically identical to what actor_fwd produced.
+        old_log_probs = [lp.detach() for lp in log_probs]
+
+    # Pre-gather log probs if needed by OPSM or GSPO to avoid duplicate gathering
+    need_full_log_probs = args.use_opsm or algorithm.needs_full_log_probs
+
+    full_log_probs = None
+    full_old_log_probs = None
+    if need_full_log_probs:
+        if padded_total_lengths is None:
+            padded_iter = [None] * len(log_probs)
+        else:
+            padded_iter = padded_total_lengths
+        # OPSM supports CP: reconstruct each sample's full response from its CP-local
+        # zig-zag shards. Under dynamic CP, gather over this mb's dynamic CP sub-group
+        # (size/rank/group), not the static CP group. (GSPO does not support CP.)
+        dynamic_cp_size = batch.get("dynamic_cp_size", None)
+        dynamic_cp_rank = batch.get("dynamic_cp_rank", None)
+        dynamic_cp_group = (
+            mpu.get_dynamic_data_context_parallel_groups(group_size=dynamic_cp_size)
+            if dynamic_cp_size is not None
+            else None
+        )
+        full_log_probs = [
+            all_gather_with_cp(
+                log_prob,
+                total_length,
+                response_length,
+                padded_total_length,
+                dynamic_cp_size=dynamic_cp_size,
+                dynamic_cp_rank=dynamic_cp_rank,
+                dynamic_cp_group=dynamic_cp_group,
+            )
+            for log_prob, total_length, response_length, padded_total_length in zip(
+                log_probs, total_lengths, response_lengths, padded_iter, strict=False
+            )
+        ]
+        full_old_log_probs = [
+            all_gather_with_cp(
+                old_log_prob,
+                total_length,
+                response_length,
+                padded_total_length,
+                dynamic_cp_size=dynamic_cp_size,
+                dynamic_cp_rank=dynamic_cp_rank,
+                dynamic_cp_group=dynamic_cp_group,
+            )
+            for old_log_prob, total_length, response_length, padded_total_length in zip(
+                old_log_probs, total_lengths, response_lengths, padded_iter, strict=False
+            )
+        ]
+
+    # Compute OPSM mask if enabled
+    if args.use_opsm:
+        opsm_mask, opsm_clipfrac = compute_opsm_mask(
+            args=args,
+            full_log_probs=full_log_probs,
+            full_old_log_probs=full_old_log_probs,
+            advantages=batch["advantages"],
+            loss_masks=batch["loss_masks"],
+        )
+
+    # Compute KL divergence (GSPO uses sequence-level KL, others use per-token KL)
+    if algorithm.kl_level == "sequence":
+        ppo_kl = compute_gspo_kl(
+            full_log_probs=full_log_probs,
+            full_old_log_probs=full_old_log_probs,
+            local_log_probs=log_probs,
+            loss_masks=batch["loss_masks"],
+        )
+        old_log_probs = torch.cat(old_log_probs, dim=0)
+        log_probs = torch.cat(log_probs, dim=0)
+
+    else:
+        old_log_probs = torch.cat(old_log_probs, dim=0)
+        log_probs = torch.cat(log_probs, dim=0)
+        ppo_kl = old_log_probs - log_probs
+
+    policy_kwargs: dict[str, dict[str, torch.Tensor]] = {}
+    if is_score_centering:
+        sc_context = build_score_centering_context(args, batch, log_probs_and_entropy)
+        sc_valid = sc_context["loss_mask"] != 0
+        # Observation and padding rows may contain -inf behavior placeholders.
+        # Sanitize before both the objective and ordinary diagnostic/reward math.
+        log_probs = torch.where(sc_valid, log_probs, 0)
+        old_log_probs = torch.where(sc_valid, old_log_probs, 0)
+        ppo_kl = old_log_probs - log_probs
+        policy_kwargs["score_centering_context"] = sc_context
+
+    pg_loss, pg_clipfrac, policy_scalar_metrics = compute_policy_loss_for(
+        args,
+        log_probs=log_probs,
+        ppo_kl=ppo_kl,
+        advantages=advantages,
+        **policy_kwargs,
+    )
+
+    if args.use_opsm:
+        pg_loss = pg_loss * opsm_mask
+
+    # Apply off-policy correction using importance sampling if enabled
+    if not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
+        # NOTE:
+        # `tis_func` may apply rejection-sampling style masking (RS) and return `modified_response_masks`.
+        # We rebuild `sum_of_sample_mean` with those masks to correct denominators for loss/backprop.
+        #
+        # However, mismatch/TIS/RS metrics (e.g., "truncate_fraction") are often defined over the
+        # *pre-RS* valid tokens. If we aggregate metrics with `modified_response_masks`, the rejected
+        # tokens are excluded from the denominator and the metric can be artificially driven to 0.
+        # Keep a copy of the original reducer (based on `batch["loss_masks"]`) for metric aggregation.
+        sum_of_sample_mean_for_mismatch_metrics = sum_of_sample_mean
+
+        assert "rollout_log_probs" in batch, "rollout_log_probs must be provided for TIS"
+
+        ois = (-ppo_kl).exp()
+        # In true on-policy mode batch["log_probs"] is absent; old_log_probs (detached
+        # list of this-step forward) is numerically identical to what actor_fwd produced,
+        # so TIS measures the same train-engine vs rollout-engine mismatch.
+        tis_train_log_probs = (
+            [lp.detach() for lp in log_probs_and_entropy["log_probs"]] if true_on_policy else batch["log_probs"]
+        )
+        tis_kwargs = {
+            "args": args,
+            "pg_loss": pg_loss,
+            "train_log_probs": tis_train_log_probs,
+            "rollout_log_probs": batch["rollout_log_probs"],
+            "loss_masks": batch["loss_masks"],
+            "total_lengths": total_lengths,
+            "response_lengths": response_lengths,
+        }
+
+        if args.custom_tis_function_path is not None:
+            tis_func = load_function(args.custom_tis_function_path)
+        else:
+            tis_func = vanilla_tis_function
+        pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
+
+        # Rebuild with the modified numerator mask while preserving the original
+        # logical-sample denominator. The masks are sliced with CP in the reducer.
+        sum_of_sample_mean = get_sum_of_sample_mean(
+            total_lengths,
+            response_lengths,
+            modified_response_masks,
+            args.calculate_per_token_loss,
+            args.qkv_format,
+            max_seq_lens,
+            padded_total_lengths,
+            dynamic_cp_size=batch.get("dynamic_cp_size", None),
+            dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+            sample_denoms=batch.get("sample_index_mask_sums", None),
+        )
+        if is_token_global:
+            sum_of_sample_mean = _get_reinforce_plus_plus_mask_safe_reducer(
+                sum_of_sample_mean, modified_response_masks
+            )
+
+    # Determine pg_loss reducer: use custom if specified, otherwise default
+    if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
+        custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
+        # Determine which loss_masks to use for pg_loss reducer
+        pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
+        pg_loss_reducer = custom_pg_loss_reducer_func(
+            total_lengths, response_lengths, pg_loss_masks, args.calculate_per_token_loss
+        )
+        if is_token_global:
+            pg_loss_reducer = _get_reinforce_plus_plus_mask_safe_reducer(pg_loss_reducer, pg_loss_masks)
+    else:
+        pg_loss_reducer = sum_of_sample_mean
+
+    pg_loss = pg_loss_reducer(pg_loss)
+    pg_clipfrac = sum_of_sample_mean(pg_clipfrac)
+    ppo_kl = sum_of_sample_mean(ppo_kl)
+
+    # entropy loss
+    entropy = log_probs_and_entropy["entropy"]
+    entropy = torch.cat(entropy, dim=0)
+    if is_score_centering:
+        entropy = torch.where(sc_valid, entropy, 0)
+
+    entropy_loss = sum_of_sample_mean(entropy)
+
+    loss = pg_loss - args.entropy_coef * entropy_loss
+
+    if args.use_kl_loss:
+        ref_log_probs = batch["ref_log_probs"]
+        ref_log_probs = torch.cat(ref_log_probs, dim=0)
+        if is_score_centering:
+            ref_log_probs = torch.where(sc_valid, ref_log_probs, 0)
+        # A zero coefficient makes KL diagnostic-only. Attaching its graph
+        # can still produce NaN gradients through 0 * exp(large_log_ratio).
+        with torch.set_grad_enabled(torch.is_grad_enabled() and args.kl_loss_coef != 0):
+            importance_ratio = None
+            if args.use_unbiased_kl:
+                importance_ratio = torch.exp(log_probs - old_log_probs)
+            kl = compute_approx_kl(
+                log_probs,
+                ref_log_probs,
+                kl_loss_type=args.kl_loss_type,
+                importance_ratio=importance_ratio,
+            )
+            kl_loss = sum_of_sample_mean(kl)
+
+        if args.kl_loss_coef != 0:
+            loss = loss + args.kl_loss_coef * kl_loss
+
+    opd_loss, opd_reported_loss = compute_policy_opd_loss(
+        args=args,
+        batch=batch,
+        metric_reducer=opd_metric_reducer,
+        log_probs=log_probs,
+        old_log_probs=old_log_probs,
+        log_probs_and_entropy=log_probs_and_entropy,
+    )
+    if opd_loss is not None:
+        loss = loss + opd_loss
+
+    if log_probs.numel() == 0:
+        loss += 0 * logits.sum(dtype=torch.float32)
+
+    train_rollout_logprob_abs_diff = None
+    if "rollout_log_probs" in batch and batch["rollout_log_probs"] is not None:
+        rollout_log_probs = torch.cat(batch["rollout_log_probs"], dim=0)
+        # Train/inference mismatch = |train-engine logprob - rollout-engine logprob| for
+        # the SAME tokens+weights. old_log_probs is the wrong reference under
+        # --use-rollout-logprobs: there old_log_probs IS rollout_log_probs (see the
+        # assignment above), so the diff would collapse to 0. Use the actor-fwd
+        # train-side recompute (batch["log_probs"], populated when --get-mismatch-metrics
+        # forces the extra forward) and fall back to this step's fresh forward log_probs
+        # otherwise (colocate on-policy: rollout weights == current weights).
+        if not args.use_rollout_logprobs:
+            train_side_log_probs = old_log_probs
+        elif batch.get("log_probs"):
+            train_side_log_probs = torch.cat(batch["log_probs"], dim=0)
+        else:
+            train_side_log_probs = log_probs.detach()
+        if is_score_centering:
+            rollout_log_probs = torch.where(sc_valid, rollout_log_probs, 0)
+            train_side_log_probs = torch.where(sc_valid, train_side_log_probs, 0)
+        train_rollout_logprob_abs_diff = sum_of_sample_mean((train_side_log_probs - rollout_log_probs).abs())
+        train_rollout_prob_abs_diff = sum_of_sample_mean(
+            (torch.exp(train_side_log_probs) - torch.exp(rollout_log_probs)).abs()
+        )
+
+    reported_loss = {
+        "loss": loss.clone().detach(),
+        "pg_loss": pg_loss.clone().detach(),
+        "entropy_loss": entropy_loss.clone().detach(),
+        "pg_clipfrac": pg_clipfrac.clone().detach(),
+        "ppo_kl": ppo_kl.clone().detach(),
+    }
+
+    # Trajectory-replay capture: record the loss.policy stage. No-op unless
+    # capture is enabled and this step is selected (single global read).
+    capture_hooks.capture_policy_loss(
+        old_log_probs=old_log_probs,
+        log_probs=log_probs,
+        entropy=entropy,
+        advantages=advantages,
+        loss_masks=batch["loss_masks"],
+        response_lengths=response_lengths,
+        total_lengths=total_lengths,
+        reported_loss=reported_loss,
+        micro_batch_index=batch.get("replay_micro_batch_index"),
+    )
+
+    if train_rollout_logprob_abs_diff is not None:
+        reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()
+        reported_loss["train_rollout_prob_abs_diff"] = train_rollout_prob_abs_diff.clone().detach()
+
+    if args.use_kl_loss:
+        reported_loss["kl_loss"] = kl_loss.clone().detach()
+
+    reported_loss.update(opd_reported_loss)
+
+    if is_score_centering and args.get_mismatch_metrics:
+        # Diagnostics only: the old TIS helper also multiplies pg_loss, which
+        # would incorrectly apply a sampled-token weight to the SC correction.
+        log_ratio = (train_side_log_probs - rollout_log_probs).detach()
+        reported_loss["mismatch_kl"] = sum_of_sample_mean(-log_ratio)
+        reported_loss["mismatch_k3_kl"] = sum_of_sample_mean(log_ratio.exp() - log_ratio - 1)
+    elif not is_score_centering and (args.get_mismatch_metrics or args.use_tis):
+        # Aggregate mismatch/TIS/RS related metrics with the *pre-RS* masks.
+        # See comment above where `sum_of_sample_mean_for_mismatch_metrics` is defined.
+        reported_loss["ois"] = sum_of_sample_mean_for_mismatch_metrics(ois).clone().detach()
+        # Assume all metrics are already cloned and detached
+        for metric_key, metric_value in tis_metrics.items():
+            key_name = f"{metric_key}"
+            reported_loss[key_name] = sum_of_sample_mean_for_mismatch_metrics(metric_value)
+
+    if args.use_opsm:
+        reported_loss["opsm_clipfrac"] = opsm_clipfrac
+
+    duplicate_policy_metrics = reported_loss.keys() & policy_scalar_metrics.keys()
+    if duplicate_policy_metrics:
+        raise ValueError(f"Policy scalar metrics would overwrite existing metrics: {sorted(duplicate_policy_metrics)}")
+    reported_loss.update(policy_scalar_metrics)
+
+    return loss, reported_loss
+
+
+def value_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute clipped value loss and metrics.
+
+    Extracts current value predictions from `logits`, compares them against
+    stored old values with clipping, and computes the maximum of clipped and
+    unclipped squared errors (PPO-style value clipping).
+
+    Args:
+        args: Configuration containing `value_clip` threshold.
+        batch: Mini-batch with "values" (old predictions), "returns",
+            "unconcat_tokens", "total_lengths", and "response_lengths".
+        logits: Value head output with shape `[1, T, 1]`.
+        sum_of_sample_mean: Reduction function that averages per-sample values.
+
+    Returns:
+        Tuple of `(loss, metrics)` where `loss` is a scalar tensor and
+        `metrics` contains detached scalars "value_loss" and "value_clipfrac".
+    """
+    old_values = torch.cat(batch["values"], dim=0)
+
+    _, values = get_values(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        max_seq_lens=batch.get("max_seq_lens", None),
+        padded_total_lengths=batch.get("padded_total_lengths", None),
+        cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+    )
+    values = torch.cat([value.flatten() for value in values["values"]], dim=0)
+
+    returns = torch.cat(batch["returns"], dim=0)
+
+    values_clipfrac = torch.abs(values - old_values) > args.value_clip
+    values_clipped = old_values + (values - old_values).clamp(-args.value_clip, args.value_clip)
+    surr1 = (values_clipped - returns) ** 2
+    surr2 = (values - returns) ** 2
+    loss = torch.max(surr1, surr2)
+
+    loss = sum_of_sample_mean(loss)
+    values_clipfrac = sum_of_sample_mean(values_clipfrac.float())
+
+    # make sure the gradient could backprop correctly.
+    if values.numel() == 0:
+        loss += 0 * values.sum()
+
+    reported_loss = {
+        "value_loss": loss.clone().detach(),
+        "value_clipfrac": values_clipfrac.clone().detach(),
+    }
+
+    return loss, reported_loss
+
+
+def _sft_loss_metrics(
+    args: Namespace,
+    batch: RolloutBatch,
+    loss: torch.Tensor,
+    token_losses: torch.Tensor,
+    *,
+    negate: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Reuse computed token NLL for source diagnostics without changing
+    loss."""
+    metrics = {"loss": loss.clone().detach()}
+    names = getattr(args, "_sft_dataset_names", ())
+    if not names:
+        return metrics
+    if negate:
+        token_losses = -token_losses.detach()
+    dataset_ids = batch.get("dataset_ids")
+    if dataset_ids is None:
+        raise ValueError("YAML mixture training requires dataset_ids in every microbatch")
+    masks = get_cp_local_loss_masks(
+        batch["total_lengths"],
+        batch["response_lengths"],
+        batch["loss_masks"],
+        args.qkv_format,
+        batch.get("max_seq_lens"),
+        batch.get("padded_total_lengths"),
+        batch.get("dynamic_cp_size"),
+        batch.get("dynamic_cp_rank"),
+    )
+    cp_rank = batch.get("dynamic_cp_rank")
+    if cp_rank is None:
+        cp_rank = mpu.get_context_parallel_rank()
+    metrics.update(dataset_loss_sums(names, dataset_ids, token_losses, masks, count_samples=cp_rank == 0))
+    return metrics
+
+
+def sft_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute supervised fine-tuning loss over response tokens.
+
+    Computes log-probabilities of the ground-truth tokens in the response
+    segments and returns the negative log-likelihood as the loss.
+
+    Args:
+        args: Configuration (passed through to helpers).
+        batch: Mini-batch with "unconcat_tokens", "response_lengths", and
+            "total_lengths".
+        logits: Policy logits with shape `[1, T, V]`.
+        sum_of_sample_mean: Reduction function that averages per-sample values.
+
+    Returns:
+        Tuple of `(loss, metrics)` where `metrics` contains a single detached
+        scalar "loss".
+    """
+    response_lengths = batch["response_lengths"]
+    total_lengths = batch["total_lengths"]
+
+    _, log_probs_and_entropy = get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=total_lengths,
+        response_lengths=response_lengths,
+        pre_shifted_labels=batch.get("unconcat_pre_shifted_labels"),
+        with_entropy=False,
+        max_seq_lens=batch.get("max_seq_lens", None),
+        padded_total_lengths=batch.get("padded_total_lengths", None),
+        cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+    )
+
+    log_probs = log_probs_and_entropy["log_probs"]
+    log_probs = torch.cat(log_probs, dim=0)
+    loss = -sum_of_sample_mean(log_probs)
+
+    # make sure the gradient could backprop correctly.
+    if log_probs.numel() == 0:
+        loss += 0 * logits.sum()
+
+    return loss, _sft_loss_metrics(args, batch, loss, log_probs, negate=True)
+
+
+def dpo_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute a pair-summed DPO objective using explicit pair identity."""
+    if len(batch["response_lengths"]) % 2 != 0:
+        raise ValueError("DPO micro-batch must contain an even number of chosen/rejected branches")
+    _, values = get_log_probs_and_entropy(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        with_entropy=False,
+        max_seq_lens=batch.get("max_seq_lens", None),
+        padded_total_lengths=batch.get("padded_total_lengths", None),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+    )
+    policy_token_log_probs = values["log_probs"]
+
+    pair_ids = batch.get("preference_branch_pair_ids")
+    branch_is_chosen = batch.get("preference_is_chosen")
+    if pair_ids is None or branch_is_chosen is None:
+        raise ValueError("DPO batch is missing preference pair identity fields")
+    chosen_indices, rejected_indices = build_preference_pair_indices(pair_ids, branch_is_chosen)
+    chosen_index = torch.as_tensor(chosen_indices, dtype=torch.long, device=logits.device)
+    rejected_index = torch.as_tensor(rejected_indices, dtype=torch.long, device=logits.device)
+
+    policy_sums = masked_sequence_sums(policy_token_log_probs, batch["loss_masks"], logits.device)
+    policy_chosen = policy_sums.index_select(0, chosen_index)
+    policy_rejected = policy_sums.index_select(0, rejected_index)
+    reference_free = bool(args.dpo_reference_free)
+    if reference_free:
+        reference_chosen = reference_rejected = None
+    else:
+        reference_values = batch.get("ref_log_probs")
+        if reference_values is None:
+            raise ValueError("standard DPO batch is missing frozen-reference log-probabilities")
+        reference_sums = masked_sequence_sums(reference_values, batch["loss_masks"], logits.device)
+        reference_chosen = reference_sums.index_select(0, chosen_index)
+        reference_rejected = reference_sums.index_select(0, rejected_index)
+    pair_losses = dpo_pair_loss(
+        policy_chosen,
+        policy_rejected,
+        reference_chosen=reference_chosen,
+        reference_rejected=reference_rejected,
+        beta=args.dpo_beta,
+        reference_free=reference_free,
+    )
+    chosen_rewards = dpo_rewards(policy_chosen, reference_chosen, beta=args.dpo_beta)
+    rejected_rewards = dpo_rewards(policy_rejected, reference_rejected, beta=args.dpo_beta)
+    # pair_losses is never empty: build_preference_pair_indices raises on an
+    # empty micro-batch, so no gradient-safety fallback is needed here.
+    loss = pair_losses.sum()
+    reward_margin = chosen_rewards - rejected_rewards
+    strict, tie, tie_aware = preference_accuracy(reward_margin)
+    metrics = {
+        "dpo/loss": pair_losses.detach().sum(),
+        "dpo/logps_chosen": policy_chosen.detach().sum(),
+        "dpo/logps_rejected": policy_rejected.detach().sum(),
+        "dpo/reward_chosen": chosen_rewards.detach().sum(),
+        "dpo/reward_rejected": rejected_rewards.detach().sum(),
+        "dpo/reward_margin": reward_margin.detach().sum(),
+        "dpo/strict_accuracy": strict.to(torch.float32).detach().sum(),
+        "dpo/tie_rate": tie.to(torch.float32).detach().sum(),
+        "dpo/tie_aware_accuracy": tie_aware.detach().sum(),
+    }
+    metrics["dpo/pair_accuracy"] = metrics["dpo/strict_accuracy"]
+    if not reference_free:
+        metrics["dpo/ref_logps_chosen"] = reference_chosen.detach().sum()
+        metrics["dpo/ref_logps_rejected"] = reference_rejected.detach().sum()
+    return loss, metrics
+
+
+def reward_model_loss_function(
+    args: Namespace,  # noqa: ARG001
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],  # noqa: ARG001
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute pair-summed Bradley-Terry loss over adjacent chosen/rejected
+    branches."""
+    if len(batch["total_lengths"]) % 2 != 0:
+        raise ValueError("reward-model micro-batch must contain an even number of chosen/rejected branches")
+    scores = select_packed_sequence_scores(logits, batch["total_lengths"])
+    pair_ids = batch.get("preference_branch_pair_ids")
+    branch_is_chosen = batch.get("preference_is_chosen")
+    if pair_ids is None or branch_is_chosen is None:
+        raise ValueError("reward-model batch is missing preference pair identity fields")
+    chosen_indices, rejected_indices = build_preference_pair_indices(pair_ids, branch_is_chosen)
+    chosen_index = torch.as_tensor(chosen_indices, dtype=torch.long, device=logits.device)
+    rejected_index = torch.as_tensor(rejected_indices, dtype=torch.long, device=logits.device)
+    chosen_scores = scores.index_select(0, chosen_index)
+    rejected_scores = scores.index_select(0, rejected_index)
+    pair_losses = reward_model_pair_loss(chosen_scores, rejected_scores)
+    margins = chosen_scores - rejected_scores
+    loss = pair_losses.sum()
+    return loss, {
+        "rm/loss": pair_losses.detach().sum(),
+        "rm/score_chosen_mean": chosen_scores.detach().sum(),
+        "rm/score_rejected_mean": rejected_scores.detach().sum(),
+        "rm/score_margin_mean": margins.detach().sum(),
+        "rm/accuracy": (margins > 0).to(torch.float32).detach().sum(),
+        "rm/_score_chosen_second_moment": chosen_scores.detach().square().sum(),
+        "rm/_score_rejected_second_moment": rejected_scores.detach().square().sum(),
+    }
+
+
+def get_sequence_classification_outputs(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+) -> tuple[torch.Tensor, list[int]]:
+    """Pool one classification logit vector per sample on the owning CP
+    rank."""
+    local_logits: list[torch.Tensor] = []
+    local_indices: list[int] = []
+    for sample_idx, (logits_chunk, _) in enumerate(
+        get_responses(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            max_seq_lens=batch.get("max_seq_lens", None),
+            padded_total_lengths=batch.get("padded_total_lengths", None),
+            cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+            apply_temperature=False,
+            dynamic_cp_size=batch.get("dynamic_cp_size", None),
+            dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        )
+    ):
+        if logits_chunk.shape[0] == 0:
+            continue
+        if logits_chunk.shape != (1, int(args.num_labels)):
+            raise ValueError(
+                "sequence classification pooling expected one logit vector with shape "
+                f"(1, {args.num_labels}), got {tuple(logits_chunk.shape)} for sample {sample_idx}"
+            )
+        local_logits.append(logits_chunk.squeeze(0))
+        local_indices.append(sample_idx)
+
+    if not local_logits:
+        return logits.new_empty((0, int(args.num_labels))), local_indices
+    return torch.stack(local_logits, dim=0), local_indices
+
+
+def gather_with_local_grad(features: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:
+    """Gather detached remote features, preserving only this rank's graph."""
+    world_size = dist.get_world_size(process_group)
+    if world_size == 1:
+        return features
+    # Shape agreement is checked collectively before all_gather, so one rank's
+    # partial batch cannot leave its peers hanging in a tensor collective.
+    shape = torch.tensor(features.shape, device=features.device, dtype=torch.long)
+    shapes = [torch.empty_like(shape) for _ in range(world_size)]
+    dist.all_gather(shapes, shape, group=process_group)
+    torch._assert_async(torch.stack(shapes).eq(shape).all(), "InfoNCE ranks must have equal complete feature batches")
+    gathered = [torch.empty_like(features) for _ in range(world_size)]
+    dist.all_gather(gathered, features.contiguous(), group=process_group)
+    gathered[dist.get_rank(process_group)] = features
+    return torch.cat(gathered, dim=0)
+
+
+def infonce_loss(
+    query: torch.Tensor,
+    positive: torch.Tensor,
+    *,
+    temperature: float = 0.05,
+    process_group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Native mean one-way InfoNCE, before the backend's gradient reduction.
+
+    Every DP rank evaluates the global objective with only its own feature
+    graph attached. Summing those rank-local gradients gives the gradient of
+    the full objective.
+    """
+    if query.ndim != 2 or query.shape != positive.shape or query.shape[0] == 0:
+        raise ValueError("InfoNCE features must have matching nonempty [pairs, hidden] shapes")
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("InfoNCE temperature must be finite and positive")
+    if process_group is None and dist.is_initialized():
+        raise ValueError("Distributed InfoNCE requires an explicit data-parallel process group")
+    if process_group is not None:
+        query = gather_with_local_grad(query, process_group)
+        positive = gather_with_local_grad(positive, process_group)
+    if query.shape[0] < 2:
+        raise ValueError("InfoNCE requires at least two pairs per global batch")
+    if query.dtype in (torch.float16, torch.bfloat16):
+        query, positive = query.float(), positive.float()
+    # Apply the cosine epsilon per row after feature normalization, without
+    # constructing a [pairs, pairs, hidden] tensor.
+    query = F.normalize(F.normalize(query, dim=-1), dim=-1, eps=1e-8)
+    positive = F.normalize(F.normalize(positive, dim=-1), dim=-1, eps=1e-8)
+    scores = (query @ positive.transpose(0, 1)) / temperature
+    return F.cross_entropy(scores, torch.arange(scores.shape[0], device=scores.device))
+
+
+infonce_loss.requires_dp_gradient_sum = True
+
+
+def embedding_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    hidden_states: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Apply InfoNCE or a custom embedding loss, then scale it."""
+    from relax.utils.training.embedding import pool_packed_embeddings, scale_for_megatron_sample_mean
+
+    features = pool_packed_embeddings(
+        hidden_states,
+        batch["total_lengths"],
+        positions=batch.get("embedding_positions"),
+        padded_lengths=batch.get("padded_total_lengths"),
+    )
+    group = mpu.get_data_parallel_group(with_context_parallel=False)
+    loss_path = getattr(args, "custom_loss_function_path", None)
+    compute_loss = load_function(loss_path) if loss_path else infonce_loss
+    mean_loss = compute_loss(
+        features[::2], features[1::2], temperature=args.contrastive_temperature, process_group=group
+    )
+    global_pairs = int(batch.get("dynamic_global_batch_size", args.global_batch_size))
+    dp_size = dist.get_world_size(group)
+    loss = scale_for_megatron_sample_mean(mean_loss, global_pairs=global_pairs, dp_size=dp_size)
+    metric_loss = loss.detach()
+    if getattr(compute_loss, "requires_dp_gradient_sum", False):
+        # Each rank owns a disjoint part of the global gradient; compensate
+        # for DDP averaging while keeping the forward value and metric intact.
+        loss = metric_loss + (loss - metric_loss) * dp_size
+    return loss, {"loss": metric_loss}
+
+
+def sequence_classification_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute single-label CE or multi-label BCE on last-valid-token
+    logits."""
+    labels = batch.get("classification_labels")
+    if labels is None:
+        raise ValueError("sequence classification batch is missing classification_labels")
+
+    metric_name = "accuracy" if args.problem_type == "single_label_classification" else "subset_accuracy"
+    local_logits, local_indices = get_sequence_classification_outputs(args, batch, logits)
+    if local_indices:
+        local_labels = [labels[i] for i in local_indices]
+        if args.problem_type == "single_label_classification":
+            label_tensor = torch.stack([torch.as_tensor(label).reshape(()) for label in local_labels]).to(
+                device=local_logits.device, dtype=torch.long
+            )
+            per_sample_loss = F.cross_entropy(local_logits, label_tensor, reduction="none")
+            per_sample_correct = (local_logits.argmax(dim=-1) == label_tensor).float()
+        else:
+            label_tensor = torch.stack([torch.as_tensor(label).reshape(-1) for label in local_labels]).to(
+                device=local_logits.device, dtype=torch.float32
+            )
+            if label_tensor.shape != local_logits.shape:
+                raise ValueError(
+                    f"multi-label targets must have shape {tuple(local_logits.shape)}, got {tuple(label_tensor.shape)}"
+                )
+            per_sample_loss = F.binary_cross_entropy_with_logits(
+                local_logits,
+                label_tensor,
+                reduction="none",
+            ).mean(dim=-1)
+            predictions = torch.sigmoid(local_logits) >= args.classification_threshold
+            per_sample_correct = predictions.eq(label_tensor.bool()).all(dim=-1).float()
+
+        loss = sum_of_sample_mean(per_sample_loss)
+        accuracy = sum_of_sample_mean(per_sample_correct)
+    else:
+        loss = logits.sum() * 0.0
+        accuracy = logits.detach().sum() * 0.0
+
+    return loss, {"loss": loss.detach(), metric_name: accuracy.detach()}
+
+
+def sft_loss_function_chunked(
+    args: Namespace,
+    batch: RolloutBatch,
+    hidden_states: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """SFT loss that defers lm_head into the loss to avoid materializing the
+    full [B, S, V/TP] logits tensor. ``hidden_states`` is [B, S, H] (the bypass
+    in forward_step gathers any SP-sharded hidden into full S);
+    ``lm_head_forward`` is the captured original output_layer.forward.
+
+    Inner-func signature matches ``sft_loss_function``; dispatched from
+    ``loss_function`` via ``partial(this, lm_head_forward=lm_head_forward)`` so
+    the recompute wrap, CP grad-flow guard, Megatron scaling tail, and return-
+    tuple shape all reuse ``loss_function``'s outer body. Body itself mirrors
+    ``sft_loss_function`` one-for-one — only difference is passing
+    ``lm_head_forward`` into ``get_log_probs_and_entropy`` (which then chunks
+    the lm_head + CE matmul internally — see that function's docstring).
+    """
+    plans = batch.get("selective_logit_rows")
+    if plans and Envs.RELAX_SFT_SELECTIVE_MULTIMODAL_LOGITS:
+        # Compare the CPU-built plan against the actual supervision mask
+        # after multimodal expansion and alignment.
+        coverage = []
+        for mask, (full_rows, indices) in zip(batch["loss_masks"], plans, strict=True):
+            flat = mask.reshape(-1)
+            if flat.numel() != full_rows or flat.device != indices.device:
+                raise ValueError("Selective SFT logits metadata does not match the loss mask")
+            kept = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, indices, True)
+            coverage.append(((flat == 0) | kept).all())
+        torch._assert_async(torch.stack(coverage).all(), "Selective SFT logits omit supervised rows")
+
+    if getattr(args, "_qwen_fused_head", False):
+        assert args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
+        assert args.context_parallel_size == 1 and args.rollout_temperature == 1.0
+        assert batch.get("dynamic_cp_size", 1) in (None, 1)
+        pairs = list(
+            get_responses(
+                hidden_states,
+                args=args,
+                unconcat_tokens=batch["unconcat_tokens"],
+                total_lengths=batch["total_lengths"],
+                response_lengths=batch["response_lengths"],
+                pre_shifted_labels=batch.get("unconcat_pre_shifted_labels"),
+                max_seq_lens=batch.get("max_seq_lens"),
+                padded_total_lengths=batch.get("padded_total_lengths"),
+                cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+                apply_temperature=False,
+            )
+        )
+        if not pairs or not any(hidden.size(0) for hidden, _ in pairs):
+            loss = hidden_states.sum() * 0
+            per_row_loss = hidden_states.new_empty(0)
+        else:
+            if plans is not None:
+                from relax.models.qwen3_5.selective_loss import selected_linear_loss
+
+                per_row_loss = selected_linear_loss(pairs, plans, lm_head_forward)
+            else:
+                hidden = torch.cat([hidden for hidden, _ in pairs], dim=0)
+                targets = torch.cat([target for _, target in pairs], dim=0)
+                per_row_loss = lm_head_forward(hidden, labels=targets)
+            loss = sum_of_sample_mean(per_row_loss)
+        return loss, _sft_loss_metrics(args, batch, loss, per_row_loss)
+
+    _, log_probs_and_entropy = get_log_probs_and_entropy(
+        hidden_states,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        pre_shifted_labels=batch.get("unconcat_pre_shifted_labels"),
+        with_entropy=False,
+        max_seq_lens=batch.get("max_seq_lens", None),
+        padded_total_lengths=batch.get("padded_total_lengths", None),
+        cp_output_is_zigzag=batch.get("cp_output_is_zigzag", False),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        lm_head_forward=lm_head_forward,
+        selective_logit_rows=plans,
+    )
+
+    log_probs = log_probs_and_entropy["log_probs"]
+    log_probs = torch.cat(log_probs, dim=0)
+    loss = -sum_of_sample_mean(log_probs)
+
+    if log_probs.numel() == 0:
+        loss += 0 * hidden_states.sum()
+
+    return loss, _sft_loss_metrics(args, batch, loss, log_probs, negate=True)
+
+
+def mtp_only_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    hidden_states: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Trigger the attached MTP auxiliary loss without a main language loss."""
+    del args, batch, sum_of_sample_mean
+    loss = 0.0 * hidden_states.sum()
+    return loss, {"loss": loss.detach()}
+
+
+def loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    num_microbatches: int,
+    logits: torch.Tensor,
+    *,
+    lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None,
+) -> tuple[torch.Tensor, int | torch.Tensor, dict[str, list[str] | torch.Tensor]]:
+    """Dispatch to the configured loss and rescale for Megatron integration.
+
+    Selects the loss function based on `args.loss_type`, computes the loss
+    and metrics, then
+    rescales the loss by micro-batch and parallelism factors to integrate with
+    Megatron's gradient accumulation.
+
+    Args:
+        args: Configuration specifying `loss_type`, `calculate_per_token_loss`,
+            `global_batch_size`, and optionally `custom_loss_function_path`.
+        batch: Mini-batch with "loss_masks", "response_lengths", and other
+            keys required by the selected loss function.
+        num_microbatches: Number of gradient accumulation steps.
+        logits: Model outputs (policy or value head). For SFT chunked path,
+            this is actually hidden_states `[B, S, H]` (model() bypassed the
+            output_layer); ``lm_head_forward`` must be supplied so the loss
+            function can run lm_head per sub-chunk.
+        lm_head_forward: Captured original output_layer.forward callable from
+            ``_bypass_output_layer``; only meaningful when SFT chunked path is
+            active. Forward_step always partials this in (None when not chunked).
+
+    Returns:
+        Tuple of `(scaled_loss, normalizer, logging_dict)` where:
+        - `scaled_loss` is the loss tensor (scalar) rescaled for Megatron.
+        - `normalizer` is `num_tokens` (scalar tensor) if
+          `args.calculate_per_token_loss` is True, else `1` (int).
+        - `logging_dict` has keys "keys" (list of str metric names) and
+          "values" (1D tensor: [denominator, metric1, metric2, ...]). The
+          denominator is the token count for per-token loss and a zero
+          placeholder for sample-mean loss. "num_tokens" separately carries
+          the effective signal count used to detect no-signal steps
+          (pairs for embedding, tokens otherwise).
+    """
+    is_embedding = is_embedding_sft_mode(args)
+    if is_embedding:
+        if num_microbatches != 1:
+            raise ValueError("embedding requires one complete contrastive microbatch per optimizer update")
+        # A single-token sequence can yield a useful embedding even when its
+        # shifted language-model mask is empty.
+        num_tokens = logits.new_tensor(len(batch["total_lengths"]) // 2, dtype=torch.int)
+    else:
+        # Count this rank's contributing tokens so the CP reduction counts
+        # each token once, including when the CP degree changes per microbatch.
+        num_tokens = get_cp_local_num_tokens(
+            batch["total_lengths"],
+            batch["response_lengths"],
+            batch["loss_masks"],
+            args.qkv_format,
+            batch.get("max_seq_lens", None),
+            batch.get("padded_total_lengths", None),
+            dynamic_cp_size=batch.get("dynamic_cp_size", None),
+            dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        )
+
+    sum_of_sample_mean = get_sum_of_sample_mean(
+        batch["total_lengths"],
+        batch["response_lengths"],
+        batch["loss_masks"],
+        args.calculate_per_token_loss,
+        args.qkv_format,
+        batch.get("max_seq_lens", None),
+        batch.get("padded_total_lengths", None),
+        dynamic_cp_size=batch.get("dynamic_cp_size", None),
+        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        sample_denoms=batch.get("sample_index_mask_sums", None),
+    )
+
+    chunked_sft_loss = False
+    if getattr(args, "mtp_only_training", False):
+        func = mtp_only_loss_function
+    else:
+        match args.loss_type:
+            case "policy_loss":
+                func = policy_loss_function
+            case "value_loss":
+                func = value_loss_function
+            case "dpo":
+                func = dpo_loss_function
+            case "rm":
+                func = reward_model_loss_function
+            case "sft":
+                if is_embedding:
+                    func = embedding_loss_function
+                elif getattr(args, "task_type", "causal_lm") == "seq_cls":
+                    func = sequence_classification_loss_function
+                elif getattr(args, "sft_chunked_logits", False) and lm_head_forward is not None:
+                    # Bind lm_head_forward so chunked path matches the standard
+                    # inner-func signature; outer body (recompute, CP guard,
+                    # Megatron scaling, return-tuple) is then shared with legacy.
+                    func = partial(sft_loss_function_chunked, lm_head_forward=lm_head_forward)
+                    chunked_sft_loss = True
+                else:
+                    func = sft_loss_function
+            case "custom_loss":
+                func = load_function(args.custom_loss_function_path)
+            case _:
+                raise ValueError(f"Unknown loss type: {args.loss_type}")
+
+    # Chunked SFT checkpoints each head+CE block, so backward never rebuilds
+    # a whole sequence of full-vocabulary softmax buffers at once.
+    if args.recompute_loss_function and not chunked_sft_loss:
+        loss, log = checkpoint(
+            func,
+            args,
+            batch,
+            logits,
+            sum_of_sample_mean,
+            use_reentrant=getattr(args, "recompute_loss_function_use_reentrant", True),
+        )
+    else:
+        loss, log = func(args, batch, logits, sum_of_sample_mean)
+
+    # Preserve the pre-registry scalar logging convention: only per-token
+    # aggregation compensates for the framework's token denominator.
+    if args.calculate_per_token_loss:
+        algorithm = ALGORITHM_SPECS.get(getattr(args, "advantage_estimator", None))
+        if algorithm is not None:
+            for key in algorithm.policy_scalar_metric_names:
+                if key in log:
+                    log[key] = log[key] * num_tokens
+
+    # With allgather-CP, some CP ranks may have no loss-contributing tokens (e.g., all
+    # padding or all-masked). Without this, gradient doesn't flow through their attention
+    # path, so the CP gather's backward (reduce-scatter) is not called, deadlocking other
+    # CP ranks that call it. Adding this zero loss forces autograd to traverse the full
+    # graph on every rank without changing gradient values.
+    if args.allgather_cp and mpu.get_context_parallel_world_size() > 1:
+        loss = loss + 0 * logits.sum(dtype=torch.float32)
+
+    # Fully-async + dynamic-batch path injects per-rollout loss_scale and tags
+    # dummy micro-batches (used to align num_microbatches across DPs). Dummy
+    # mbs must contribute zero gradient AND zero metric values.
+    is_dummy = batch.get("__is_dummy__", False)
+    explicit_loss_scale = batch.get("__loss_scale__", None)
+
+    # Rescale the loss for Megatron's gradient accumulation. The non-per-token
+    # branch folds in the DP(+CP) world size (cancelled by DDP's 1/dp_cp grad
+    # scaling); the per-token branch does NO CP scaling (normalization is the
+    # all-reduced CP-local token count in finalize_model_grads).
+    global_batch_size = batch.get("dynamic_global_batch_size", args.global_batch_size)
+    if not args.calculate_per_token_loss:
+        if is_dummy:
+            # Zero-out gradient contribution but keep the autograd graph
+            # connected so PP/CP backward collectives still complete.
+            loss = 0.0 * loss
+        elif explicit_loss_scale is not None:
+            loss = loss * explicit_loss_scale
+        else:
+            loss = (
+                loss
+                * num_microbatches
+                / global_batch_size
+                * mpu.get_data_parallel_world_size(with_context_parallel=True)
+            )
+    else:
+        if is_dummy:
+            loss = 0.0 * loss
+        # Non-dummy per-token path: do NOT scale by cp_size. `loss` is the
+        # CP-local token-sum; finalize_model_grads normalizes the summed gradient
+        # by the all-reduced CP-local `num_tokens`. A `* cp_size` here would weight
+        # each sample by its CP degree — wrong when CP differs across micro-batches
+        # (dynamic CP). Under static CP the removed factor exactly cancels the old
+        # full-count denominator, leaving the final loss/grad unchanged.
+
+    effective_num_tokens = torch.zeros_like(num_tokens) if is_dummy else num_tokens
+    is_sequence_classification = getattr(args, "task_type", "causal_lm") == "seq_cls"
+    denominator = (
+        effective_num_tokens
+        if args.calculate_per_token_loss or is_sequence_classification
+        else torch.zeros_like(num_tokens)
+    )
+    metric_values = [
+        value.to(logits.device) if isinstance(value, torch.Tensor) else torch.tensor(value, device=logits.device)
+        for value in log.values()
+    ]
+    log_values = torch.stack([denominator] + metric_values)
+    if is_dummy:
+        # Drop this mb's contribution from logged metric averages.
+        log_values = torch.zeros_like(log_values)
+
+    return (
+        loss,
+        (effective_num_tokens if args.calculate_per_token_loss else torch.tensor(1, device=logits.device)),
+        {
+            "keys": list(log.keys()),
+            "values": log_values,
+            "num_tokens": effective_num_tokens,
+        },
+    )
