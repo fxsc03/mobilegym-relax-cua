@@ -32,3 +32,21 @@ expected = (values.float() * torch.rsqrt(values.float().square().mean(-1, keepdi
 torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 torch.cuda.synchronize()
 print("Training/sampling imports and native CUDA RMSNorm check passed", flush=True)
+
+# Exercise the training GDN backend, including its TileLang compiler and backward.
+# An import/RMSNorm-only check cannot detect a mixed CUDA compiler/header installation.
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+q = torch.nn.functional.normalize(torch.randn(1, 256, 8, 128, device='cuda', dtype=torch.bfloat16), dim=-1).requires_grad_()
+k = torch.nn.functional.normalize(torch.randn_like(q), dim=-1).requires_grad_()
+v = torch.randn(1, 256, 16, 128, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+g = (-torch.rand(1, 256, 16, device='cuda', dtype=torch.float32)).requires_grad_()
+beta = torch.rand(1, 256, 16, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+cu_seqlens = torch.tensor([0, 128, 256], device='cuda', dtype=torch.int32)
+output, _ = chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta,
+    cu_seqlens=cu_seqlens, use_qk_l2norm_in_kernel=False)
+assert output.shape == v.shape and torch.isfinite(output).all()
+output.float().square().mean().backward()
+for name, value in [('q', q), ('k', k), ('v', v), ('g', g), ('beta', beta)]:
+    assert value.grad is not None and torch.isfinite(value.grad).all(), name
+torch.cuda.synchronize()
+print('Packed GDN forward/backward and CUDA compilation check passed', flush=True)

@@ -1,0 +1,31 @@
+# Copy to .cua-env.b3008; set paths for the current host.
+MOBILEGYM_BASE_PYTHON=/opt/sglang/bin/python3
+MEGATRON=/root/Megatron-LM
+MODEL_DIR=/models
+MOBILEGYM_CUDA_COMPAT=0
+NUM_GPUS=8
+NUM_NODES=1
+NUM_GPUS_PER_NODE=8
+RAY_JOBS_ADDRESS=http://127.0.0.1:8265
+NCCL_SOCKET_IFNAME=lo
+MOBILEGYM_POOL_HOST=127.0.0.1
+MOBILEGYM_POOL_COUNT=4
+MOBILEGYM_POOL_BROWSERS=4
+MOBILEGYM_POOL_SESSIONS=24
+TRAIN_BALANCE_DATA=1
+USE_CLEARML=0
+MOBILEGYM_CLEARML_PROFILE=train-05-dapo
+CLEARML_PROJECT=fengxiaoshi/mobilegym
+# Optional: independent runtime and copied frontend on shared workspaces.
+# MOBILEGYM_RUNTIME=/data/mobilegym-runtime-b3008
+# MOBILEGYM_REPO=/data/mobilegym-runtime-b3008/MobileGym-plusplus
+# MOBILEGYM_FRONTEND_BUILD_DIR=/data/mobilegym-runtime-b3008/MobileGym-plusplus
+# MOBILEGYM_DATA_TARBALL=/data/mobilegym-data-direct.tar.gz
+
+# Pin compiler and headers to the same toolkit (avoid mixed pip cu13 toolchains).
+CUDA_HOME=/usr/local/cuda-13.0
+CUDA_PATH=/usr/local/cuda-13.0
+TORCHINDUCTOR_COMPILE_THREADS=1
+
+CKPT_ROOT=/mnt/tidalfs-awsea01-ren/dataset/pevek_share/fengxiaoshi/mobilegym-checkpoints
+MOBILEGYM_SAVE_INTERVAL=1

@@ -938,6 +938,7 @@ class RuntimeGroupStream:
     protected: bool = False
     dropping: bool = False
     stop_reason: tuple[str, str, str] | None = None
+    source_group_index: int | None = None
 
 
 def agentic_eval_concurrency_from_args(args: Namespace, eval_group_size: int) -> int:
@@ -1086,6 +1087,7 @@ class RuntimeDomain:
                 group_input.samples[sample_position].session_id = session_id
             stream = RuntimeGroupStream(
                 group_id=group_id,
+                source_group_index=group_input.samples[0].group_index,
                 shard=shard,
                 first_request_barrier=loop.create_future(),
                 session_results=tuple(

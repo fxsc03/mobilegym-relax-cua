@@ -35,7 +35,8 @@ def read_task_ids(path: Path) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
 
-def task_rows(task_ids: list[str], registry_path: Path | None, tool_config: str) -> list[dict]:
+def task_rows(task_ids: list[str], registry_path: Path | None, tool_config: str, *,
+              official_mobilegym: bool = False) -> list[dict]:
     registry = {}
     if registry_path is not None:
         for line in registry_path.read_text(encoding="utf-8").splitlines():
@@ -44,6 +45,10 @@ def task_rows(task_ids: list[str], registry_path: Path | None, tool_config: str)
                 if row["tool_config"] == tool_config:
                     registry[row["task_id"]] = row
     bench_registry = None
+    if official_mobilegym:
+        from bench_env.config import RunnerConfig
+
+        benchmark = RunnerConfig(agent="qwen35_session", model_name="")
     rows = []
     for task_id in task_ids:
         if task_id in registry:
@@ -57,7 +62,11 @@ def task_rows(task_ids: list[str], registry_path: Path | None, tool_config: str)
 
                 bench_registry = TaskRegistry()
             task = bench_registry.create_task(task_id)
-            instruction, apps, max_steps = task.description, list(task.apps), int(task.max_steps or 45)
+            # Official instructions can depend on the phone state sampled by setup().
+            # The MobileGym agent reads the rendered instruction from that session.
+            instruction = task.templates[0] if official_mobilegym else task.description
+            apps = list(task.apps)
+            max_steps = benchmark.get_max_steps(task) if official_mobilegym else int(task.max_steps or 45)
         rows.append(
             {
                 "prompt": [{"role": "user", "content": instruction}],
@@ -80,12 +89,14 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     parser.add_argument("--registry", type=Path, default=None, help="taskdb registry jsonl (needed for om2rl.* ids)")
     parser.add_argument("--tool-config", default="hybrid", choices=["hybrid", "gui_only"])
+    parser.add_argument("--official-mobilegym", action="store_true", help="use official per-task eval budgets")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--num-rows", type=int, default=None, help="repeat seeded permutations up to this many rows")
     parser.add_argument("--seed", type=int, default=20261022)
     args = parser.parse_args()
 
-    rows = task_rows(read_task_ids(args.task_ids)[: args.limit], args.registry, args.tool_config)
+    rows = task_rows(read_task_ids(args.task_ids)[: args.limit], args.registry, args.tool_config,
+                     official_mobilegym=args.official_mobilegym)
     if not rows or (args.num_rows is not None and args.num_rows < 1):
         parser.error("The task split and row count must be nonempty")
     if args.num_rows is not None:

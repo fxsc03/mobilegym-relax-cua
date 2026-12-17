@@ -3372,15 +3372,17 @@ class MegatronTrainRayActor(TrainRayActor):
 
         return rollout_only, actor_fwd_only
 
-    def _wait_for_previous_eval(self, max_wait_seconds: int = 1800) -> None:
+    def _wait_for_previous_eval(self, max_wait_seconds: int | None = None) -> None:
         """Block until the rollout service's previous evaluation has finished.
 
         Only rank 0 polls the rollout HTTP endpoint; all ranks synchronise via
         a barrier afterwards so they proceed together.
         Args:
             max_wait_seconds: Maximum time (in seconds) to wait for eval
-                completion before giving up and proceeding. Defaults to 300.
+                completion. Defaults to RELAX_EVAL_WAIT_SECONDS.
         """
+        if max_wait_seconds is None:
+            max_wait_seconds = Envs.RELAX_EVAL_WAIT_SECONDS
         if dist.get_rank() == 0:
             try:
                 rollout_serve_url = get_serve_url("rollout")

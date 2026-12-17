@@ -44,15 +44,33 @@ def cpu_times() -> tuple[int, int]:
     return sum(fields), idle
 
 
-def container_mem_gb() -> float | None:
-    """Memory charged to this container's cgroup (what the OOM killer compares with the limit)."""
-
-    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
-        try:
-            return round(int(Path(path).read_text()) / 2**30, 1)
-        except (OSError, ValueError):
+def container_memory():
+    """Cgroup charge and working set (charge minus inactive file pages), in GiB."""
+    root = Path("/sys/fs/cgroup")
+    groups = {}
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        _, controllers, name = line.split(":", 2)
+        for controller in controllers.split(","):
+            groups[controller] = name.lstrip("/")
+    for controller, mount, usage, inactive in (
+        ("", root, "memory.current", "inactive_file"),
+        ("memory", root / "memory", "memory.usage_in_bytes", "total_inactive_file"),
+    ):
+        if controller not in groups:
             continue
-    return None
+        for directory in (mount / groups[controller], mount):
+            try:
+                charge = int((directory / usage).read_text())
+            except (OSError, ValueError):
+                continue
+            result = {"mem_gb": round(charge / 2**30, 1)}
+            try:
+                stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+                result["mem_ws_gb"] = round(max(0, charge - int(stats[inactive])) / 2**30, 1)
+            except (OSError, KeyError, ValueError):
+                pass
+            return result
+    return {"mem_gb": None}
 
 
 def pool_sample(urls: list[str]) -> dict:
@@ -96,7 +114,7 @@ def main() -> None:
             "host": os.uname().nodename,
             "cpu_util": round(cpu_util, 3),
             "load1": os.getloadavg()[0],
-            "mem_gb": container_mem_gb(),
+            **container_memory(),
             **pool_sample(urls),
         }
         with open(args.out, "a", encoding="utf-8") as handle:

@@ -81,6 +81,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--suite", default="core")
     parser.add_argument("--task-ids", default="", help="Comma-separated full task IDs or class names")
     parser.add_argument("--task-ids-file", default=None, help="File containing one task ID per line")
+    parser.add_argument("--instruction-manifest", help="Use each selected task's published instruction from this manifest")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--parallel", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=None)
@@ -172,6 +173,7 @@ async def async_main(args: argparse.Namespace) -> int:
         model_extra_body=model_extra_body,
         interaction_mode=args.interaction_mode,
         suite=args.suite,
+        instruction_manifest=args.instruction_manifest,
         task_ids=tuple(
             line.strip()
             for line in (

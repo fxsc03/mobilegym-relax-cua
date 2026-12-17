@@ -21,12 +21,13 @@ export MOBILEGYM_GATEWAY_PORT="${MOBILEGYM_GATEWAY_PORT:-4180}"
 export MOBILEGYM_CDN_PORT="${MOBILEGYM_CDN_PORT:-$((MOBILEGYM_GATEWAY_PORT + 2))}"
 export MOBILEGYM_POOL_PORT="${MOBILEGYM_POOL_PORT:-$((MOBILEGYM_GATEWAY_PORT + 10))}"
 export MOBILEGYM_POOL_COUNT="${MOBILEGYM_POOL_COUNT:-16}"
+export MOBILEGYM_POOL_HOST="${MOBILEGYM_POOL_HOST:-127.0.0.1}"
 export MOBILEGYM_RAY_PORT="${MOBILEGYM_RAY_PORT:-8265}"
 export MOBILEGYM_ENV_URL="${MOBILEGYM_ENV_URL:-https://127.0.0.1:$MOBILEGYM_GATEWAY_PORT}"
 if [[ -z "${MOBILEGYM_ENVSERVER_URL:-}" ]]; then
     pool_urls=()
     for ((index=0; index<MOBILEGYM_POOL_COUNT; index++)); do
-        pool_urls+=("http://127.0.0.1:$((MOBILEGYM_POOL_PORT + index))")
+        pool_urls+=("http://$MOBILEGYM_POOL_HOST:$((MOBILEGYM_POOL_PORT + index))")
     done
     export MOBILEGYM_ENVSERVER_URL="$(IFS=,; printf '%s' "${pool_urls[*]}")"
     unset index pool_urls
@@ -40,11 +41,11 @@ if [[ -n "${MOBILEGYM_PROXY:-}" ]]; then
     export https_proxy="$MOBILEGYM_PROXY" http_proxy="$MOBILEGYM_PROXY"
     export HTTPS_PROXY="$MOBILEGYM_PROXY" HTTP_PROXY="$MOBILEGYM_PROXY"
 fi
-if [[ -d /usr/local/cuda/compat ]]; then
+if [[ "${MOBILEGYM_CUDA_COMPAT:-1}" == 1 && -d /usr/local/cuda/compat ]]; then
     export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"
 fi
 export PYTHONPATH="$RELAX:$MEGATRON:$_mobilegym_plugin_dir:$MOBILEGYM_REPO:$MOBILEGYM_PROJECT_ROOT/taskdb:$MOBILEGYM_PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 _mobilegym_local_ips="$(hostname -I 2>/dev/null | xargs | tr ' ' ',')" || _mobilegym_local_ips=""
-export NO_PROXY="127.0.0.1,localhost${_mobilegym_local_ips:+,$_mobilegym_local_ips},${NO_PROXY:-}"
+export NO_PROXY="127.0.0.1,localhost,$MOBILEGYM_POOL_HOST${_mobilegym_local_ips:+,$_mobilegym_local_ips},${NO_PROXY:-}"
 export no_proxy="$NO_PROXY"
 unset _mobilegym_plugin_dir _mobilegym_local_ips

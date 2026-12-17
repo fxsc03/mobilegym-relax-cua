@@ -6,8 +6,8 @@ Every export of a session carries the same trajectory ``outcome`` (0/1, or None 
 
 GRPO: z-score the outcomes of the valid sessions in the group and broadcast each session's
 value to all of its exports. Groups with fewer than two valid sessions, or all-0 / all-1
-groups, get advantage 0 (they are kept, not resampled: the KL term still applies). Sessions
-with env_error get 0 and are left out of the group statistics.
+groups, get advantage 0. Sessions with env_error get 0 and are left out of the group
+statistics. The M1 dynamic filter subsequently drops incomplete and homogeneous groups.
 
 MOBILEGYM_RUN_DIR set -> one row per group appended to ``<run_dir>/groups.jsonl``.
 """
@@ -40,11 +40,37 @@ def group_advantages(outcomes: list[float | None]) -> tuple[list[float], bool]:
     return [0.0 if value is None else (value - mean) / (std + 1e-6) for value in outcomes], True
 
 
-def compute_advantages(sessions: list[dict[str, dict[str, Any]]]) -> list[dict[str, float]]:
+def compute_advantages(sessions: list[dict[str, dict[str, Any]]]):
+    if os.environ.get("MOBILEGYM_REPAIR") == "1" and all(
+        m.get("rollout_mode", "train") == "train" for exports in sessions for m in exports.values()
+    ):
+        import asyncio
+        review = asyncio.to_thread(_compute_group, sessions, True)
+        if os.environ.get("MOBILEGYM_REPAIR_GPU"):
+            from relax.agentic.pipeline.runtime import finish_before_cancellation
+            # The sync actor can reclaim this GPU only after in-flight reviews release it.
+            return finish_before_cancellation(review, "mobilegym-shared-gpu-review")
+        return review
+    return _compute_group(sessions, False)
+
+
+def _compute_group(sessions, repair_enabled):
     if any(not exports for exports in sessions):
         raise ValueError("every MobileGym session must export at least one committed turn")
     outcomes = [_session_outcome(exports) for exports in sessions]
+    audit = {}
+    if repair_enabled:
+        from mobilegym_agent.repair import repair_group
+        outcomes, audit = repair_group(sessions, outcomes, Path(os.environ["MOBILEGYM_RUN_DIR"]))
     advantages, valid = group_advantages(outcomes)
+    turn_values = None
+    turn_audit = None
+    if repair_enabled and os.environ.get("MOBILEGYM_TURN_CREDIT") == "1" and valid and all(
+        reward in (0, 1) for reward in outcomes
+    ):
+        from mobilegym_agent.turn_credit import apply_credit
+
+        turn_values, turn_audit = apply_credit(Path(os.environ["MOBILEGYM_RUN_DIR"]), sessions, advantages)
 
     run_dir = os.environ.get("MOBILEGYM_RUN_DIR", "").strip()
     if run_dir:
@@ -58,6 +84,8 @@ def compute_advantages(sessions: list[dict[str, dict[str, Any]]]) -> list[dict[s
             "rewards": outcomes,
             "valid": valid,
             "advantages": [round(value, 6) for value in advantages],
+            **({"repair": audit} if audit else {}),
+            **({"turn_credit": turn_audit} if turn_audit is not None else {}),
             "exports": [len(exports) for exports in sessions],
             "n_env_error": sum(value is None for value in outcomes),
             "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -68,4 +96,10 @@ def compute_advantages(sessions: list[dict[str, dict[str, Any]]]) -> list[dict[s
         except OSError:
             pass  # diagnostics must never break a training step
 
+    if repair_enabled:
+        if turn_values is None:
+            turn_values = [{name: advantage for name in exports}
+                           for exports, advantage in zip(sessions, advantages)]
+        return [{name: {"advantage": advantage, "reward": reward} for name, advantage in exports.items()}
+                for exports, reward in zip(turn_values, outcomes)]
     return [{name: advantage for name in exports} for exports, advantage in zip(sessions, advantages)]

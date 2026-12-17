@@ -1,5 +1,6 @@
 """Fixed-denominator held-out metrics for the existing Relax eval callback."""
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -60,20 +61,43 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics):
         and not getattr(args, 'skip_eval_before_train', False)
         and not getattr(args, '_mobilegym_baseline_evaluated', False)
     )
+    # Startup uses id 0; regular eval uses zero-based training rollout ids.
+    completed_updates = 0 if initial_eval else rollout_id + 1
     records = []
     for dataset in args.eval_datasets:
-        if dataset.n_samples_per_eval_prompt != 5:
-            raise ValueError('Held-out monitoring requires 5 episodes per task')
-        record = summarize(dataset.name, data[dataset.name], task_ids)
-        # Startup uses id 0; regular eval uses zero-based training rollout ids.
-        completed_updates = 0 if initial_eval else rollout_id + 1
+        record = summarize(dataset.name, data[dataset.name], task_ids, dataset.n_samples_per_eval_prompt)
+        astra_metrics = {}
+        if dataset.name == 'heldout128':
+            from mobilegym_agent.heldout_astra import BUNDLE_NAME, METRIC, compare
+            if config_path.with_name(BUNDLE_NAME).is_file():
+                dual = compare(config_path.parent, task_ids, data[dataset.name], dataset.n_samples_per_eval_prompt)
+                record['astra'] = dual
+                if dual['scoring_errors']:
+                    logging.getLogger(__name__).error('Astra scoring errors at update %s: %s',
+                                                       completed_updates, dual['scoring_errors'])
+                else:
+                    rate = dual['astra_pass_rate_with_fallback']
+                    record['metrics'][f'eval/{dataset.name}/astra_heldout_acc'] = rate
+                    astra_metrics[f'mobilegym_heldout/{METRIC}'] = round(rate, 4)
+        metric_step = completed_updates
+        if dataset.name == 'heldout128' and os.environ.get('RELAX_CLEARML_SCALAR_HOOK'):
+            from mobilegym_agent.clearml_baseline import eval_metrics
+            from relax.utils import tracking_utils
+            tracking_utils.log_direct(args, completed_updates, {**eval_metrics(data[dataset.name], record), **astra_metrics})
+            metric_step = rollout_id
+        if dataset.n_samples_per_eval_prompt == 1:
+            record['per_task_instance'] = {
+                s.metadata['task_id']: [s.metadata.get('eval_instance_seed'), s.metadata['eval_instruction_sha256']]
+                for s in data[dataset.name]['samples'] if s.metadata.get('eval_instruction_sha256')
+            }
         record.update(rollout_id=rollout_id, completed_updates=completed_updates)
         records.append(record)
         if extra_metrics is not None:
             extra_metrics.update(record['metrics'])
+            extra_metrics['eval/step'] = metric_step
         else:
             from relax.utils import tracking_utils
-            metrics = {**record['metrics'], 'eval/step': rollout_id}
+            metrics = {**record['metrics'], 'eval/step': metric_step}
             tracking_utils.log(args, metrics, step_key='eval/step')
     run_dir = os.environ.get('MOBILEGYM_RUN_DIR')
     if run_dir:

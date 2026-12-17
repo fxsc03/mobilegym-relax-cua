@@ -278,6 +278,9 @@ class RolloutDataSource(DataSource):
         else:
             prompt_samples = [Sample() for _ in range(num_samples)]
 
+        return self._expand_prompt_groups(prompt_samples)
+
+    def _expand_prompt_groups(self, prompt_samples):
         samples = []
         for prompt_sample in prompt_samples:
             group = []

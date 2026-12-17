@@ -29,6 +29,10 @@ class EnvServerError(RuntimeError):
     pass
 
 
+class _PoolFull(EnvServerError):
+    pass
+
+
 def to_observation(payload: dict[str, Any]) -> Observation:
     return Observation(screenshot_bytes=base64.b64decode(payload["screenshot_b64"]), route=dict(payload.get("route") or {}))
 
@@ -39,40 +43,67 @@ def to_feedback(payload: dict[str, Any]) -> StepFeedback:
                         payload.get("output") if ok else payload.get("error"))
 
 
-def pick_shard(base_urls: str, key: str) -> str:
-    """``base_urls`` may list several envserver processes (comma-separated); a session sticks to one.
-
-    One server process is bound by a single core (Playwright traffic + state JSON), so the pool
-    runs as several processes (``envserver/launch.sh``) and clients spread by crc32(session id).
-    """
-
+def _shard_order(base_urls: str, key: str) -> list[str]:
     urls = [url.strip().rstrip("/") for url in base_urls.split(",") if url.strip()]
-    return urls[zlib.crc32(key.encode()) % len(urls)]
+    first = zlib.crc32(key.encode()) % len(urls)
+    return urls[first:] + urls[:first]
+
+
+def pick_shard(base_urls: str, key: str) -> str:
+    return _shard_order(base_urls, key)[0]
 
 
 class EnvClient:
     def __init__(self, base_url: str, task_id: str, tool_config: str, *, session_id: str | None = None,
-                 lease_s: float = 90.0, heartbeat_s: float = 20.0, timeout_s: float = 300.0):
-        self.base_url = pick_shard(base_url, session_id or task_id)
+                 lease_s: float = 90.0, heartbeat_s: float = 20.0, timeout_s: float = 300.0,
+                 turn_credit: bool = False):
+        self._shards = _shard_order(base_url, session_id or task_id)
+        self.base_url = self._shards[0]
         self.task_id, self.tool_config, self.session_id = task_id, tool_config, session_id
         self.lease_s, self.heartbeat_s = lease_s, heartbeat_s
         self._http = httpx.AsyncClient(timeout=timeout_s, trust_env=False)
         self._heartbeat: asyncio.Task | None = None
         self.sid: str | None = None
         self.task: dict[str, Any] = {}
+        self.turn_credit = turn_credit
+        self.turn_context: dict[str, Any] | None = None
         self.obs: dict[str, Any] = {}
         self.agent_answer: str | None = None
 
     async def _post(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         response = await self._http.post(f"{self.base_url}{path}", json=payload or {})
+        if path == "/v1/sessions" and response.status_code == 429:
+            raise _PoolFull(f"{path}: HTTP 429: {response.text[:500]}")
         if response.status_code != 200:
             raise EnvServerError(f"{path}: HTTP {response.status_code}: {response.text[:500]}")
         return response.json()
 
+    async def _create_session(self):
+        payload = {"task_id": self.task_id, "tool_config": self.tool_config,
+                   "session_id": self.session_id, "lease_s": self.lease_s}
+        if self.turn_credit:
+            payload["turn_credit"] = True
+        # A 429 is returned before allocation. A transport error could follow a
+        # successful create, so only an explicit capacity refusal is retried.
+        for delay in (0, 1, 2, 4, 8, 16):
+            if delay:
+                await asyncio.sleep(delay)
+            for url in self._shards:
+                self.base_url = url
+                try:
+                    return await self._post("/v1/sessions", payload)
+                except _PoolFull as error:
+                    last_full = error
+        raise last_full
+
     async def __aenter__(self) -> "EnvClient":
-        created = await self._post("/v1/sessions", {"task_id": self.task_id, "tool_config": self.tool_config,
-                                                    "session_id": self.session_id, "lease_s": self.lease_s})
+        try:
+            created = await self._create_session()
+        except BaseException:
+            await self._http.aclose()
+            raise
         self.sid, self.task, self.obs = created["sid"], created["task"], created["obs"]
+        self.turn_context = created.get("turn_credit")
         self._heartbeat = asyncio.create_task(self._beat())
         return self
 
@@ -100,12 +131,15 @@ class EnvClient:
         self.agent_answer = result.get("agent_answer")
         return result
 
-    async def verify(self, answer: str | None = None) -> dict[str, Any]:
-        return await self._post(f"/v1/sessions/{self.sid}/verify", {"answer": answer})
+    async def verify(self, answer: str | None = None, *, repair_evidence: bool = False,
+                     include_failed_evidence: bool = False) -> dict[str, Any]:
+        return await self._post(f"/v1/sessions/{self.sid}/verify", {
+            "answer": answer, "repair_evidence": repair_evidence, "include_failed_evidence": include_failed_evidence,
+        })
 
 
 async def run_remote_episode(episode: EnvClient, agent: Any, max_steps: int, recorder: Any = None,
-                             interaction_mode: str = "hybrid") -> HybridRunResult:
+                             interaction_mode: str = "hybrid", *, on_step=None) -> HybridRunResult:
     """HybridAgentRuntime.run with the env behind envserver (same order of tool discovery and feedback)."""
 
     agent.reset(episode.task["instruction"])
@@ -145,6 +179,8 @@ async def run_remote_episode(episode: EnvClient, agent: Any, max_steps: int, rec
                                   ui_effect=str(payload.get("ui_effect") or "none"), route_before=route_before,
                                   route_after=dict(obs.route), started_at=started_at, finished_at=time.time())
         trace.append(record)
+        if on_step is not None:
+            on_step(record, result)
         if recorder:
             recorder.record_step(record, before_obs, obs, agent.last_messages)
         if result["done"]:

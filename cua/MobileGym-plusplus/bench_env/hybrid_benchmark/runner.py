@@ -75,6 +75,7 @@ class HybridBenchmarkConfig:
     enable_thinking: bool = True
     require_think_tags: bool = False
     qwen35_tool_call_mode: str = "native"
+    instruction_manifest: str | None = None
 
 
 def _split_suites(suite: str) -> list[str]:
@@ -97,6 +98,13 @@ def _load_tasks(config: HybridBenchmarkConfig) -> list[Any]:
         tasks = tasks[: max(0, config.limit)]
     if not tasks:
         raise ValueError("No hybrid benchmark tasks selected")
+    if config.instruction_manifest:
+        rows = json.loads(Path(config.instruction_manifest).read_text(encoding="utf-8"))["tasks"]
+        instructions = {row["task_id"]: row["instruction"] for row in rows}
+        if len(instructions) != len(rows):
+            raise ValueError("Duplicate task IDs in instruction manifest")
+        for task in tasks:
+            task.benchmark_instruction = instructions[task.id]
     return tasks
 
 
@@ -113,7 +121,7 @@ def _task_payload(task: Any) -> dict[str, Any]:
     return {
         "task_id": task.id,
         "dataset_id": spec.task_id,
-        "instruction": task.description,
+        "instruction": getattr(task, "benchmark_instruction", task.description),
         "apps": list(task.apps),
         "setup_profiles": list(spec.setup_profiles),
         "candidate_tools": list(spec.candidate_tools),
@@ -315,7 +323,7 @@ async def _run_one(
         )
         max_steps = config.max_steps or task.max_steps or 45
         run_result = await runtime.run(
-            task.description,
+            getattr(task, "benchmark_instruction", task.description),
             max_steps=max_steps,
             initial_observation=initial_obs,
         )

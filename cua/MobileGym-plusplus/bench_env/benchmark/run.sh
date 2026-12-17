@@ -125,6 +125,7 @@ echo "[MobileGym++ Bench] Running all $N_TASKS tasks -> $OUT"
 "$PY" -m bench_env.hybrid_benchmark \
   --suite "$SUITES" \
   --task-ids-file "$TASK_IDS_FILE" \
+  --instruction-manifest "$MANIFEST" \
   --interaction-mode "$MODE" \
   --agent-protocol "$AGENT_PROTOCOL" \
   "${RUNTIME_ARGS[@]}" \

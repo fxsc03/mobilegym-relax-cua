@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -64,8 +65,9 @@ class RelaxLLMClient(LLMClient):
     request exactly as sent plus the reply exactly as returned.
     """
 
-    def __init__(self, **kwargs: Any):
+    def __init__(self, *, turn_credit: bool = False, **kwargs: Any):
         super().__init__(**kwargs)
+        self.turn_credit = turn_credit
         self.turn_records: list[dict[str, Any]] = []
         self.model_request_s = 0.0
         self.visual_context = None
@@ -80,6 +82,9 @@ class RelaxLLMClient(LLMClient):
 
     def chat(self, *, messages: list[dict[str, Any]], args: dict[str, Any] | None = None):
         args = args or {}
+        if self.turn_credit:
+            args = {**args, "stream": False,
+                    "extra_body": {**(args.get("extra_body") or {}), "relax_return_request_id": True}}
         if self.visual_context is not None:
             turn = sum(message.get("role") == "assistant" for message in messages)
             if turn != self._vcs_turn:
@@ -113,6 +118,8 @@ class RelaxLLMClient(LLMClient):
                     (args.get("extra_body") or {}).get("chat_template_kwargs") or {}
                 ),
                 "finish_reason": finish_reason,
+                **({"relax_request_id": result.raw.get("relax_request_id")}
+                   if self.turn_credit and isinstance(result.raw, dict) else {}),
             }
         )
         if self.visual_context is not None:
@@ -183,6 +190,7 @@ def _record_run(summary: dict[str, Any], run_result: Any) -> None:
         steps=len(run_result.trace),
         tool_calls=sum(name != "mobile_use" for name in calls),
         parse_failures=sum(record.call is None for record in run_result.trace),
+        over_4000_char_turns=sum(len(record.response or "") > 4000 for record in run_result.trace),
     )
 
 
@@ -211,7 +219,17 @@ def _make_task(task_id: str) -> Any:
     return TaskRegistry().create_task(task_id)
 
 
-async def _local_episode(task_id, tool_config, agent, step_cap, episode_dir, summary, timings) -> None:
+def _episode_max_steps(task_budget: int, step_cap: int, eval_budget: int | None) -> int:
+    if eval_budget is not None:
+        return eval_budget
+    override = int(_session_env("MOBILEGYM_TASK_MAX_STEPS", "0") or 0)
+    if _session_env("RELAX_ROLLOUT_MODE") == "train" and override > 0:
+        task_budget = override
+    return min(task_budget, step_cap) if step_cap > 0 else task_budget
+
+
+async def _local_episode(task_id, tool_config, agent, step_cap, episode_dir, summary, timings, *,
+                         eval_budget: int | None = None, eval_state: Path | None = None) -> None:
     """In-process phone (no envserver): the smoke-run path."""
 
     task = _make_task(task_id)
@@ -230,7 +248,8 @@ async def _local_episode(task_id, tool_config, agent, step_cap, episode_dir, sum
         initial_obs = await task.setup(env)
         initial_obs = replace(initial_obs, state=await env.get_state(required_apps=list(task.apps)))
         timings["setup_s"] = time.monotonic() - phase
-        max_steps = min(int(task.max_steps or 45), step_cap) if step_cap > 0 else int(task.max_steps or 45)
+        max_steps = _episode_max_steps(int(task.max_steps or 45), step_cap, eval_budget)
+        summary["max_steps"] = max_steps
         runtime = HybridAgentRuntime(env, agent, recorder=HybridArtifactRecorder(episode_dir), interaction_mode=tool_config)
         phase = time.monotonic()
         run_result = None
@@ -247,6 +266,14 @@ async def _local_episode(task_id, tool_config, agent, step_cap, episode_dir, sum
         judge = task.evaluate(JudgeInput(init_obs=initial_obs, last_obs=final_obs, answer=answer))
         timings["verify_s"] = time.monotonic() - phase
         _record_verdict(summary, judge.success, judge.progress, judge.judge_error)
+        summary["clean"] = judge.clean
+        if eval_state is not None and not judge.judge_error:
+            from mobilegym_agent.heldout_astra import write_state
+            from mobilegym_agent.repair import evidence
+            try:
+                write_state(eval_state, evidence(task, tool_config, initial_obs, final_obs, answer, judge))
+            except Exception as error:
+                summary["eval_state_error"] = str(error)
     finally:
         try:
             task.teardown(env)
@@ -257,22 +284,43 @@ async def _local_episode(task_id, tool_config, agent, step_cap, episode_dir, sum
 
 async def _remote_episode(
     task_id, tool_config, agent, step_cap, episode_dir, summary, timings, *,
-    url, session_id,
+    url, session_id, eval_budget: int | None = None, eval_state: Path | None = None,
 ) -> None:
     """Phone leased from envserver (docs/relax_integration.md §H)."""
 
     from envserver.client import EnvClient, EnvServerError, run_remote_episode
 
     phase = time.monotonic()
-    async with EnvClient(url, task_id, tool_config, session_id=session_id) as episode:
+    turn_credit = getattr(getattr(agent, "llm", None), "turn_credit", False)
+    client_options = {"turn_credit": True} if turn_credit else {}
+    async with EnvClient(url, task_id, tool_config, session_id=session_id, **client_options) as episode:
         timings["setup_s"] = time.monotonic() - phase
-        max_steps = int(episode.task["max_steps"])
-        max_steps = min(max_steps, step_cap) if step_cap > 0 else max_steps
+        if eval_budget is not None:
+            summary["eval_instance_seed"] = episode.task.get("instance_seed")
+            summary["eval_instruction_sha256"] = hashlib.sha256(episode.task["instruction"].encode()).hexdigest()
+        max_steps = _episode_max_steps(int(episode.task["max_steps"]), step_cap, eval_budget)
+        summary["max_steps"] = max_steps
         phase = time.monotonic()
         run_result = None
+        collector = None
+        if turn_credit and episode.turn_context is not None:
+            from mobilegym_agent.turn_credit import TurnRecorder
+
+            collector = TurnRecorder(episode.task["instruction"], episode.turn_context)
+
+        def collect_turn(record, result):
+            try:
+                latest = agent.llm.turn_records[-1]
+                collector.record(record, result, latest.get("relax_request_id"))
+            except (IndexError, KeyError, TypeError, ValueError) as error:
+                summary["turn_credit_error"] = str(error)[:400]
+
         try:
             recorder = HybridArtifactRecorder(episode_dir)
-            run_result = await run_remote_episode(episode, agent, max_steps, recorder, tool_config)
+            run_result = await run_remote_episode(
+                episode, agent, max_steps, recorder, tool_config,
+                **({"on_step": collect_turn} if collector is not None else {}),
+            )
             _record_run(summary, run_result)
         except EnvServerError:
             raise  # report environment errors separately from model failures
@@ -280,19 +328,53 @@ async def _remote_episode(
             _record_model_error(summary, error)
         timings["episode_s"] = time.monotonic() - phase
         phase = time.monotonic()
-        verdict = await episode.verify(None if run_result is None else run_result.agent_answer)
+        collect = _session_env("MOBILEGYM_REPAIR") == "1" and _session_env("RELAX_ROLLOUT_MODE") == "train"
+        all_outcomes = collect and _session_env("MOBILEGYM_GOAL_AUDIT") == "1"
+        answer = None if run_result is None else run_result.agent_answer
+        try:
+            verdict = await episode.verify(answer, repair_evidence=collect or eval_state is not None,
+                                           include_failed_evidence=all_outcomes or eval_state is not None)
+        except EnvServerError as error:
+            if eval_state is None:
+                raise
+            summary["eval_state_error"] = str(error)
+            verdict = await episode.verify(answer)
+        if collect and "repair_evidence" in verdict:
+            import base64
+            target = Path(_session_env("MOBILEGYM_RUN_DIR")) / "repair/evidence" / f"{session_id}.json.gz"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged = target.with_suffix(f".{os.getpid()}.tmp")
+            staged.write_bytes(base64.b64decode(verdict["repair_evidence"], validate=True))
+            staged.replace(target)
         timings["verify_s"] = time.monotonic() - phase
         _record_verdict(summary, verdict["success"], verdict["progress"], verdict["judge_error"])
         summary["clean"] = verdict["clean"]
+        if collector is not None and run_result is not None:
+            try:
+                collector.write(Path(_session_env("MOBILEGYM_RUN_DIR")) / "turn_credit/evidence" / f"{session_id}.json")
+                summary["turn_credit_events"] = len(collector.events)
+            except OSError as error:
+                summary["turn_credit_error"] = str(error)[:400]
+        if eval_state is not None and not verdict["judge_error"]:
+            from mobilegym_agent.heldout_astra import write_state
+            try:
+                write_state(eval_state, verdict["repair_evidence"])
+            except (KeyError, OSError, ValueError) as error:
+                summary["eval_state_error"] = str(error)
 
 
 async def run_session(metadata: dict[str, Any], workdir: Path, session_id: str) -> dict[str, Any]:
     task_id = str(metadata["task_id"])
     tool_config = str(metadata.get("tool_config") or HYBRID_MODE)
-    step_cap = int(_session_env("MOBILEGYM_MAX_STEPS", "0") or 0)
+    evaluation_only = metadata.get("evaluation_only", False)
+    official_eval = evaluation_only and metadata.get("official_mobilegym", False)
+    step_cap = 0 if evaluation_only else int(_session_env("MOBILEGYM_MAX_STEPS", "0") or 0)
+    eval_budget = int(metadata["max_steps"]) if official_eval else None
     envserver_url = _session_env("MOBILEGYM_ENVSERVER_URL")
 
     llm = RelaxLLMClient(
+        turn_credit=_session_env("MOBILEGYM_TURN_CREDIT") == "1" and not evaluation_only
+        and _session_env("RELAX_ROLLOUT_MODE") == "train",
         base_url=os.environ["OPENAI_BASE_URL"],
         api_key=os.environ.get("OPENAI_API_KEY", ""),
         model=_session_env("OPENAI_MODEL", "model"),
@@ -326,16 +408,27 @@ async def run_session(metadata: dict[str, Any], workdir: Path, session_id: str) 
         "group_id": _session_env("RELAX_GROUP_ID"),
     }
     episode_dir = workdir / "episode"
+    eval_state = None
+    if evaluation_only and summary["group_id"].startswith("eval:heldout128:") and _session_env("MOBILEGYM_RUN_DIR"):
+        from mobilegym_agent.heldout_astra import BUNDLE_NAME, state_path
+        run_dir = Path(_session_env("MOBILEGYM_RUN_DIR"))
+        if (run_dir / BUNDLE_NAME).is_file():
+            eval_state = state_path(run_dir, session_id)
     try:
         if envserver_url:
             await _remote_episode(task_id, tool_config, agent, step_cap, episode_dir, summary, timings,
-                                  url=envserver_url, session_id=session_id)
+                                  url=envserver_url, session_id=session_id, eval_budget=eval_budget, eval_state=eval_state)
         else:
-            await _local_episode(task_id, tool_config, agent, step_cap, episode_dir, summary, timings)
+            await _local_episode(task_id, tool_config, agent, step_cap, episode_dir, summary, timings,
+                                 eval_budget=eval_budget, eval_state=eval_state)
     except Exception as error:  # noqa: BLE001
         summary["env_error"] = "env_failed"
         summary["stop_reason"] = summary["stop_reason"] or "env_error"
         summary["last_error"] = f"{type(error).__name__}: {error}"[:2000]
+
+    if official_eval and summary["reward"] is not None:
+        summary["reward"] = float(bool(summary["reward"]) and summary.get("clean", False)
+                                  and summary["stop_reason"] == "COMPLETE")
 
     summary.update(
         model_calls=len(llm.turn_records),
@@ -400,7 +493,8 @@ def build_export(result: dict[str, Any], session_id: str, mode: str) -> list[dic
                     "env_error": summary["env_error"],
                     "agent_turns": summary["steps"],
                     "rollout_mode": mode,
-                    **{key: summary[key] for key in ("start_mode", "group_id") if key in summary},
+                    **{key: summary[key] for key in ("start_mode", "group_id", "eval_instance_seed",
+                                                     "eval_instruction_sha256") if key in summary},
                     **({"vcs_segment": record["vcs_segment"]} if "vcs_segment" in record else {}),
                 },
                 **({"reward": reward} if position == 0 else {}),
@@ -471,9 +565,9 @@ def main() -> None:
         "finished_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
     }
     if run_dir is not None:
-        rollout_dir = run_dir / "rollouts"
-        rollout_dir.mkdir(parents=True, exist_ok=True)
-        (rollout_dir / f"{session_id}.json").write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+        from mobilegym_agent.rollout_records import atomic_json
+
+        atomic_json(run_dir / "rollouts" / f"{session_id}.json", row)
 
     exports = build_export(result, session_id, mode)
     output = Path(args.output_json)

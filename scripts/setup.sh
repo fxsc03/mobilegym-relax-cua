@@ -6,10 +6,11 @@ if [[ "$#" != 0 ]]; then
     echo "Set setup options in .cua-env and run ./cua.sh setup." >&2
     exit 2
 fi
-for bin in curl rsync nginx openssl tar flock; do
+for bin in curl rsync nginx openssl tar flock fc-list; do
     command -v "$bin" >/dev/null || { echo "Missing executable $bin. See README.md." >&2; exit 1; }
 done
 mkdir -p "$MOBILEGYM_RUNTIME" "$MOBILEGYM_DATA_ROOT"
+bash "$root/scripts/install-phone-fonts.sh"
 if [[ -n "${CUA_DATA_ARCHIVE:-}" ]]; then
     python3 "$root/scripts/install_data.py" "$CUA_DATA_ARCHIVE"
 fi
@@ -39,6 +40,17 @@ if [[ -n "${MOBILEGYM_PREBUILT_DIST:-}" ]]; then
         ln -s "$(realpath "$MOBILEGYM_PREBUILT_DIST")" "$MOBILEGYM_REPO/dist"
     fi
 elif [[ ! -s "$MOBILEGYM_REPO/dist/index.html" ]]; then
+    # The original test split's reimbursement task uses these SD-card fixtures.
+    photo_dir="$MOBILEGYM_REPO/public/sdcard/DCIM/Camera"
+    upstream="https://raw.githubusercontent.com/Purewhiter/mobilegym/5fbd3f34be0e9780ae4b1e9d5089963ddbd05d38"
+    mkdir -p "$photo_dir"
+    for photo in IMG_20260417_181200.jpg IMG_20260417_181500.jpg IMG_20260417_184226.jpg \
+                 IMG_20260418_091544.jpg IMG_20260418_093000.jpg IMG_20260423_191032.jpg; do
+        if [[ ! -s "$photo_dir/$photo" ]]; then
+            curl -fL --retry 2 "$upstream/public/sdcard/DCIM/Camera/$photo" -o "$photo_dir/$photo.part"
+            mv -- "$photo_dir/$photo.part" "$photo_dir/$photo"
+        fi
+    done
     if ! command -v node >/dev/null || [[ "$(node -p 'parseInt(process.versions.node)')" -lt 22 ]]; then
         case "$(uname -m)" in
             x86_64) arch=x64 ;;
@@ -50,10 +62,12 @@ elif [[ ! -s "$MOBILEGYM_REPO/dist/index.html" ]]; then
         mkdir -p "$MOBILEGYM_RUNTIME/node"
         tar -xJf "$archive" -C "$MOBILEGYM_RUNTIME/node" --strip-components=1
     fi
-    build="$MOBILEGYM_RUNTIME/frontend-src"
+    build="${MOBILEGYM_FRONTEND_BUILD_DIR:-$MOBILEGYM_RUNTIME/frontend-src}"
     mkdir -p "$build"
-    rsync -a --delete --exclude node_modules --exclude dist --exclude mobilegym-data --exclude .nginx \
-        --exclude .git --exclude .api_gateway.pid "$MOBILEGYM_REPO/" "$build/"
+    if [[ "$(realpath "$build")" != "$(realpath "$MOBILEGYM_REPO")" ]]; then
+        rsync -a --delete --exclude node_modules --exclude dist --exclude mobilegym-data --exclude .nginx \
+            --exclude .git --exclude .api_gateway.pid "$MOBILEGYM_REPO/" "$build/"
+    fi
     printf "Building MobileGym frontend. Log: %s\n" "$MOBILEGYM_RUNTIME/frontend-build.log"
     if ! (
         set -e

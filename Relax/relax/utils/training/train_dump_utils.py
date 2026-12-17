@@ -225,7 +225,7 @@ def _sample_to_summary_record(sample, rollout_id: int, idx: int, dataset_name: s
         record["session_id"] = session_id
     if "agent_turns" in metadata:
         record["session_agent_turns"] = metadata["agent_turns"]
-    for key in ("task_id", "turn_index", "export_index", "parse_attempt", "accepted_for_execution"):
+    for key in ("task_id", "turn_index", "export_index", "parse_attempt", "accepted_for_execution", "turn_advantages"):
         if key in metadata:
             record[key] = metadata[key]
     if sample.label is not None:
