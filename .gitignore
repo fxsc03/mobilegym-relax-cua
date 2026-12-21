@@ -20,7 +20,7 @@ clearml.conf
 /cua/MobileGym-plusplus/.nginx/*
 !/cua/MobileGym-plusplus/.nginx/nginx.source.conf
 /cua/MobileGym-plusplus/mobilegym-data/
-/cua/MobileGym-plusplus/dist/
+/cua/MobileGym-plusplus/dist
 # Files installed from the separate data archive.
 /cua/MobileGym-plusplus/apps/Baicizhan/assets/articles/a_711.png
 /cua/MobileGym-plusplus/apps/Baicizhan/assets/articles/a_choc.png

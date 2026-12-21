@@ -5449,8 +5449,7 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
 
     logger.info(f"eval {rollout_id}: {log_dict}")
 
-    step = compute_rollout_step(args, rollout_id)
-    log_dict["eval/step"] = step
+    step = log_dict.setdefault("eval/step", compute_rollout_step(args, rollout_id))
     tracking_utils.log(args, log_dict, step_key="eval/step")
     tracking_utils.flush_metrics(args, step)
 

@@ -1029,7 +1029,8 @@ class Qwen35SessionAgent:
         del result
         self.last_messages = api_messages
         tool_call, tool_call_id, assistant_record = _parse_model_output(
-            raw, content, prefer_xml=self.thought_session
+            raw, content, prefer_xml=self.thought_session,
+            reasoning_in_content=self.session_family == "qwen",
         )
         if self.thought_session:
             content = normalize_thought_session_content(content)
@@ -1372,7 +1373,7 @@ def _loads(value: Any) -> Any:
 
 
 def _parse_model_output(
-    raw: Any, content: str, *, prefer_xml: bool = False
+    raw: Any, content: str, *, prefer_xml: bool = False, reasoning_in_content: bool = False
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
     message = {}
     if isinstance(raw, dict):
@@ -1395,7 +1396,10 @@ def _parse_model_output(
     xml = parse_session_tool_call(content)
     tool_call = xml if prefer_xml and xml else (native or xml)
     assistant: dict[str, Any] = {"role": "assistant", "content": content or None}
-    if isinstance(message, dict) and message.get("reasoning_content"):
+    # LLMClient already put this reasoning inside <think>. Qwen's template
+    # renders both fields when both are present, duplicating the previous turn.
+    tagged_reasoning = reasoning_in_content and content.lstrip().startswith("<think>") and "</think>" in content
+    if isinstance(message, dict) and message.get("reasoning_content") and not tagged_reasoning:
         assistant["reasoning_content"] = message["reasoning_content"]
     if tool_calls:
         assistant["tool_calls"] = tool_calls

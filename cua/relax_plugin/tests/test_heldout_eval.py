@@ -1,4 +1,5 @@
 import json
+import gzip
 import os
 from pathlib import Path
 import subprocess
@@ -67,6 +68,33 @@ def test_missing_and_failed_episodes_use_fixed_fifty_denominator():
     assert record['per_task_success_rate'][IDS[0]] == 2 / 5
 
 
+def test_official_eval_runs_one_episode_per_task_after_ten_updates(tmp_path, monkeypatch):
+    task_ids = [f'mobilegym.task_{index:03}' for index in range(256)]
+    config = tmp_path / 'eval-config.json'
+    config.write_text('{}')
+    (tmp_path / 'task_ids.json').write_text(json.dumps({'task_ids': task_ids}))
+    monkeypatch.setenv('MOBILEGYM_RUN_DIR', str(tmp_path))
+    process, arguments = eval_args({
+        **{k: v for k, v in os.environ.items() if not k.startswith('MOBILEGYM_EVAL_')},
+        'MOBILEGYM_EVAL_CONFIG': str(config), 'MOBILEGYM_EVAL_SAMPLES': '1',
+        'MOBILEGYM_EVAL_BEFORE_TRAIN': '0',
+    })
+    assert process.returncode == 0
+    assert arguments[arguments.index('--eval-interval') + 1] == '10'
+    assert arguments[arguments.index('--n-samples-per-eval-prompt') + 1] == '1'
+
+    dataset = SimpleNamespace(name='mobilegym_test256', n_samples_per_eval_prompt=1)
+    args = SimpleNamespace(eval_config=str(config), eval_datasets=[dataset], skip_eval_before_train=True)
+    metrics = {}
+    payload = {'samples': [sample(task_ids[0], 0)], 'rewards': [1]}
+    log_eval_rollout_data(9, args, {dataset.name: payload}, metrics)
+    assert metrics[f'eval/{dataset.name}/expected_episodes'] == 256
+    assert metrics[f'eval/{dataset.name}/heldout_acc'] == pytest.approx(1 / 256)
+    assert metrics['eval/step'] == 10
+    record = json.loads((tmp_path / 'metrics/heldout-eval.jsonl').read_text())
+    assert record['completed_updates'] == 10
+
+
 def test_resume_starts_are_rejected():
     payload = {'samples': [sample(IDS[0], 0, start_mode='resume', resume_id='cut')], 'rewards': [1]}
     with pytest.raises(ValueError, match='original starts'):
@@ -99,3 +127,58 @@ def test_baseline_and_first_update_have_distinct_labels_when_interval_is_one(tmp
     log_eval_rollout_data(0, args, {dataset.name: payload}, {})
     records = [json.loads(line) for line in (tmp_path / 'metrics/heldout-eval.jsonl').read_text().splitlines()]
     assert [record['completed_updates'] for record in records] == [0, 1]
+
+
+def test_clearml_eval_chart_compares_astra_and_original_on_the_same_iteration(tmp_path, monkeypatch):
+    from mobilegym_agent.clearml_baseline import ScalarProfile
+
+    monkeypatch.setenv('MOBILEGYM_RUN_DIR', str(tmp_path))
+    profile = ScalarProfile(SimpleNamespace(rollout_batch_size=8, n_samples_per_prompt=8))
+    original = {'eval/heldout128': 71 / 128}
+    assert list(profile(original, 24)) == [('eval/heldout128', 71 / 128, 24)]
+    for astra in (67 / 128, 0.0):
+        values = {**original, 'eval/heldout128/astra_heldout_acc': astra}
+        assert sorted(profile(values, 24)) == [
+            ('eval/heldout128', 71 / 128, 24), ('eval/heldout128_astra', astra, 24)]
+
+
+def test_astra_replays_original_failures_and_keeps_deferred_out_of_paired_rate(tmp_path, monkeypatch):
+    from mobilegym_agent import heldout_astra as astra
+
+    ids = IDS[:5]
+    (tmp_path / astra.BUNDLE_NAME).write_bytes(b'test')
+    versions = {tid: {'oracle_eligible': i != 2} for i, tid in enumerate(ids)}
+    monkeypatch.setattr(astra, '_versions', lambda data, task_ids: versions)
+    monkeypatch.setattr(astra, 'score_state', lambda ev, *args: ev['candidate'])
+    samples = [sample(tid, 0) for tid in ids[:3]] + [sample(ids[3], 0, env_error='setup')]
+    payload = {'samples': samples, 'rewards': [1, 0, 1, 0]}
+    for s, candidate in zip(samples[:3], (0, 1, None)):
+        path = astra.state_path(tmp_path, s.metadata['session_id'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(gzip.compress(json.dumps({'candidate': candidate}).encode()))
+    result = astra.compare(tmp_path, ids, payload, 1)
+    assert result['original_passed'] == 2 and result['astra_pass_rate_with_fallback'] == 2 / 5
+    assert result['astra_paired_pass_rate'] == result['original_paired_pass_rate'] == 1 / 4
+    assert result['missing'] == 1 and result['episodes'][2]['status'] == 'original_fallback'
+    assert result['episodes'][3]['status'] == 'env_error'
+    astra.state_path(tmp_path, samples[0].metadata['session_id']).unlink()
+    result = astra.compare(tmp_path, ids, payload, 1)
+    assert result['scoring_errors'][0]['task_id'] == ids[0]
+    assert 'astra_pass_rate_with_fallback' not in result
+
+
+def test_astra_outbox_only_exposes_new_outgoing_text_to_its_recipient():
+    from mobilegym_agent.heldout_astra import _with_outbox
+
+    def snapshot(messages):
+        return {'apps': {'wechat': {'user': {'wxid': 'me'}, 'chats': [{'id': 'peer', 'messages': messages}]}}}
+
+    def msg(mid, sender, text):
+        return {'id': mid, 'senderId': sender, 'type': 'text', 'content': text}
+
+    old = msg('1', 'me', 'same')
+    ev = {'before': snapshot([old]), 'after': snapshot([old, msg('2', 'peer', 'incoming'), msg('3', 'me', 'same')])}
+    projected = _with_outbox(ev)
+    assert projected['before']['apps']['outbox'] == []
+    assert projected['after']['apps']['outbox'] == [{'id': 'peer', 'content': 'same'}]
+    assert 'outbox' not in ev['after']['apps']

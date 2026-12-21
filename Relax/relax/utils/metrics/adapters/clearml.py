@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import os
 import subprocess
 from pathlib import Path
 
 from relax.utils.env import Envs, is_env_set
 from relax.utils.logging_utils import get_logger
-from relax.utils.misc import SingletonMeta
+from relax.utils.misc import SingletonMeta, load_function
 
 
 logger = get_logger(__name__)
@@ -84,15 +85,25 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         self.project_name, self.experiment_name, self.tags = self._get_task_info(args)
 
         import clearml
-
+        hook = os.environ.get("RELAX_CLEARML_SCALAR_HOOK")
+        self.scalar_profile = load_function(hook)(args) if hook else None
+        resume_task_id = os.environ.get("RELAX_CLEARML_RESUME_TASK_ID")
+        if resume_task_id:
+            previous = clearml.Task.get_task(task_id=resume_task_id)
+            if previous.get_project_name() != self.project_name:
+                raise ValueError("ClearML resume task belongs to a different project")
+            self.experiment_name = previous.name
         self._task: clearml.Task = clearml.Task.init(
             project_name=self.project_name,
             task_name=self.experiment_name,
             tags=self.tags,
-            continue_last_task=False,
+            # Relax reports absolute steps. An explicit integer zero keeps the
+            # existing events without adding the SDK's automatic resume offset.
+            continue_last_task=0 if resume_task_id else False,
             output_uri=False,
-            reuse_last_task_id=False,
+            reuse_last_task_id=resume_task_id or False,
             auto_connect_frameworks={"tensorboard": False, "pytorch": False},
+            **({"auto_resource_monitoring": False} if hook else {}),
         )
         try:
             from relax.utils.agentic_obs.tracking import record_clearml_task
@@ -126,6 +137,11 @@ class _ClearMLAdapter(metaclass=SingletonMeta):
         import pandas as pd
 
         _logger = self._get_logger()
+        if self.scalar_profile is not None:
+            for key, value, iteration in self.scalar_profile(data, step):
+                title, series = key.split("/", 1)
+                _logger.report_scalar(title=title, series=series, value=value, iteration=iteration)
+            return
         for k, v in data.items():
             title, series = k.split("/", 1)
 

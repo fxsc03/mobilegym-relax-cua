@@ -33,7 +33,10 @@ def main():
     capacity = 0
     for url in os.environ["MOBILEGYM_ENVSERVER_URL"].split(","):
         with opener.open(f"{url}/v1/pool", timeout=5) as response:
-            capacity += json.load(response)["max_sessions"]
+            pool = json.load(response)
+            if not pool.get("chinese_glyphs"):
+                raise ValueError(f"Chinese rendering has not passed the browser check at {url}. Restart the phone pools.")
+            capacity += pool["max_sessions"]
     print(f"MobileGym gateway and phone pools ready ({capacity} total session slots)", flush=True)
     if args.env_only:
         return
@@ -51,8 +54,10 @@ def main():
     needed = int(os.environ.get("NUM_GPUS", "8"))
     if needed < 4 or needed % 4:
         raise ValueError("The Qwen3.5 configuration uses TP4 training; set NUM_GPUS to a multiple of 4")
-    if torch.cuda.device_count() < needed:
-        raise ValueError(f"Training needs {needed} visible GPUs, found {torch.cuda.device_count()}")
+    per_node = int(os.environ.get("NUM_GPUS_PER_NODE", str(needed)))
+    visible = torch.cuda.device_count()
+    if visible < per_node:
+        raise ValueError(f"Preflight needs {per_node} visible GPUs on this node, found {visible}")
     for module in ("ray", "tensorboard"):
         importlib.import_module(module)
     if os.environ.get("USE_CLEARML") == "1":

@@ -84,7 +84,7 @@ stop_servers() {
     if [ -f "$PIDFILE_API" ]; then
         local pid
         pid="$(cat "$PIDFILE_API")"
-        kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null
+        kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
         echo "  api stopped"
         rm -f "$PIDFILE_API"
     fi

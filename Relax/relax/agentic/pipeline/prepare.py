@@ -117,11 +117,17 @@ class PrepareDomain:
             if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 raise outcome
 
-    async def discard_step(self) -> None:
+    async def discard_step(self, *, discard_fetched: bool = False) -> None:
         """Release surplus preparation while retaining unfetched/deferred
         input."""
         self.close_step()
-        await self._discard_prepared_tasks()
+        if discard_fetched:
+            # A synchronous sampler ending all current draw reservations must
+            # also drop fetched/deferred inputs before opening its next step.
+            await self.shutdown()
+            self._pending_group_inputs.clear()
+        else:
+            await self._discard_prepared_tasks()
 
     async def _fetch_group_inputs(self, requested_group_count: int) -> None:
         sample_groups = await self.data_source.get_samples.remote(requested_group_count)

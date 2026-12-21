@@ -324,6 +324,11 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
     train_data["total_lengths"] = total_lengths
     if args.debug_train_only:
         return train_data
+    if getattr(args, "agentic_custom_advantage_path", None) is not None:
+        # The agentic pipeline can put one group at a time. TransferQueue may
+        # fetch scalar-only and token-level groups together, so every row in
+        # this column must be one-dimensional. A singleton carries a scalar.
+        train_data["rewards"] = [torch.as_tensor(reward, dtype=torch.float32).reshape(-1) for reward in rewards]
     rollout_batch = dict_to_tensordict(train_data, len(total_lengths))
     return rollout_batch
 

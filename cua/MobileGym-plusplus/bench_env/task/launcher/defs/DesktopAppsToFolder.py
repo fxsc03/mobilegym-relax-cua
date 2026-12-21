@@ -30,6 +30,17 @@ class DesktopAppsToFolder(BaseTask):
     capabilities = ["nav", "create", "edit"]
     expected_changes = ["os.launcher"]
 
+    async def _prepare(self, env: Any) -> None:
+        if getattr(env, "page", None) is None:
+            return
+        state = await env.get_state()
+        visible_apps = Launcher(state["os"]).standalone_app_ids()
+        if any(app not in visible_apps for app in ENTERTAINMENT_CONTENT_APPS):
+            # The expanded registry can overflow the default workspace page.
+            # Reload the persisted layout so the launcher places overflow apps.
+            await env.page.reload()
+            await env.wait_ready()
+
     def check_goals(self, input: JudgeInput) -> list[dict[str, Any]]:
         launcher = Launcher(input.os, init=input.os_init)
         return [

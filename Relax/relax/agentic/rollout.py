@@ -706,8 +706,15 @@ class AgenticResidentPipeline:
             and context.rollout_id + 1 < self.args.num_rollout
         )
         if not retain_resident_tail:
+            finish_draws = None
             if not retain_prepared:
-                await self.prepare_domain.discard_step()
+                if (not self.args.agentic_prelaunch and not self.args.partial_rollout and not self.args.fully_async
+                    and not dynamic_close and self.args.over_sampling_batch_size > self.args.rollout_batch_size):
+                    finish_draws = getattr(self.prepare_domain.data_source, "finish_synchronous_draws", None)
+                if finish_draws is None:
+                    await self.prepare_domain.discard_step()
+                else:
+                    await self.prepare_domain.discard_step(discard_fetched=True)
             await finish_before_cancellation(
                 self._cancel_active_group_tasks(
                     rollout_id=context.rollout_id,
@@ -716,6 +723,8 @@ class AgenticResidentPipeline:
                 ),
                 "agentic-groups-discard",
             )
+            if finish_draws is not None:
+                await finish_draws.remote(context.rollout_id)
         elif dynamic_close:
             # Generation is now paused. Harvest Group tasks already complete,
             # append their aligned FIFO prefix, seal the partition, and wait for
@@ -768,15 +777,7 @@ class AgenticResidentPipeline:
                 else None
             )
             group_task = asyncio.create_task(
-                _run_group(
-                    self.runtime_domain,
-                    self.reward_domain,
-                    stream,
-                    self._opd_manager,
-                    stage_recorder=self._stage_recorder if self._stage_recorder.enabled else None,
-                    rollout_id=context.rollout_id,
-                    observation=observation,
-                ),
+                self._run_training_group(stream, context.rollout_id, observation),
                 name=f"agentic-group:{stream.group_id}",
             )
             # A task cancelled before its coroutine starts still has to release its response counts.
@@ -786,6 +787,21 @@ class AgenticResidentPipeline:
                 self._group_observations[group_task] = observation
                 context.observed_group_ids.add(stream.group_id)
         await self._record_rollout(context)
+
+    async def _run_training_group(self, stream, rollout_id, observation):
+        group = await _run_group(
+            self.runtime_domain, self.reward_domain, stream, self._opd_manager,
+            stage_recorder=self._stage_recorder if self._stage_recorder.enabled else None,
+            rollout_id=rollout_id, observation=observation,
+        )
+        feedback = getattr(self.prepare_domain.data_source, "record_group_result", None)
+        if feedback is not None:
+            accepted = await feedback.remote(rollout_id, stream.source_group_index, stream.group_id,
+                                             [ref.session_id for ref in stream.session_results], group is not None)
+            if accepted is False and group is not None:
+                self.reward_domain.discard_group_progress(stream)
+                return None
+        return group
 
     def _finish_group(self, response_keys: tuple[int | str, ...]) -> None:
         for key in response_keys:

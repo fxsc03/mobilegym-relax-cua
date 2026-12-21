@@ -33,10 +33,14 @@ import glob
 import json
 import re
 import statistics
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mobilegym_agent.rollout_records import read_rollout_row
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -128,13 +132,18 @@ def report_clearml(project: str, run_dir: Path, out_rows, eval_rows, scalars, im
         for name, value in row.items():
             if name not in {"step", "in_progress"} and isinstance(value, (int, float)) and not isinstance(value, bool):
                 clearml_logger.report_scalar("mobilegym", name, value=value, iteration=row["step"])
-    for position, row in enumerate(eval_rows):
-        if f"eval:{row['after_step']}" in reported or (position == len(eval_rows) - 1 and not final):
-            continue  # the latest round may still be running until the run ends
-        reported.add(f"eval:{row['after_step']}")
-        for name in ("heldout_pass_rate", "passed", "sessions", "env_errors", "wall_s"):
-            if row[name] is not None:
-                clearml_logger.report_scalar("mobilegym_heldout", name, value=row[name], iteration=row["after_step"])
+    config_path = run_dir / "eval-config.json"
+    paired = config_path.exists() and len(json.loads(config_path.read_text())["eval"]["datasets"]) > 1
+    latest = max((row["after_step"] for row in eval_rows), default=None)
+    for row in eval_rows:
+        key = f"eval:{row['dataset']}:{row['after_step']}" if paired else f"eval:{row['after_step']}"
+        if key in reported or (row["after_step"] == latest and not final):
+            continue
+        reported.add(key)
+        title = f"mobilegym_heldout/{row['dataset']}" if paired else "mobilegym_heldout"
+        for name in ("heldout_pass_rate", "heldout_pass_rate_astra", "passed", "sessions", "env_errors", "wall_s"):
+            if row.get(name) is not None:
+                clearml_logger.report_scalar(title, name, value=row[name], iteration=row["after_step"])
     if import_tensorboard and "tensorboard" not in reported:
         reported.add("tensorboard")
         for tag, values in scalars.items():
@@ -167,7 +176,8 @@ def main() -> None:
     labels = [step for step, _, _ in step_events]
     by_step = {tag: {step: value for step, value, _ in values} for tag, values in scalars.items()}
 
-    rollouts = [json.loads(Path(path).read_text(encoding="utf-8")) for path in glob.glob(str(run_dir / "rollouts" / "*.json"))]
+    rollouts = [row for path in (run_dir / "rollouts").glob("*.json")
+                if (row := read_rollout_row(path)) is not None]
     groups = read_jsonl(run_dir / "groups.jsonl")
     system = read_jsonl(run_dir / "metrics" / "system.jsonl")
 
@@ -239,10 +249,16 @@ def main() -> None:
                 dataset, after_step = "?", window_index(ends, started)
             rounds.setdefault((dataset, after_step), []).append(row)
     eval_rows = []
+    official_scores = {
+        (record["dataset"], record["completed_updates"]): record["metrics"]
+        for record in read_jsonl(run_dir / "metrics" / "heldout-eval.jsonl")
+    }
     for (dataset, after_step), rows in sorted(rounds.items(), key=lambda entry: entry[0][1]):
         scored = [row["reward"] for row in rows if row.get("env_error") is None and row.get("reward") is not None]
         finishes = [timestamp(row["finished_at"]) for row in rows]
         started = min(finish - float(row.get("wallclock_s") or 0) for finish, row in zip(finishes, rows))
+        scores = official_scores.get((dataset, after_step), {})
+        astra_key = f"eval/{dataset}/astra_heldout_acc"
         eval_rows.append(
             {
                 "dataset": dataset,
@@ -250,7 +266,8 @@ def main() -> None:
                 "sessions": len(rows),
                 "tasks": len({row["task_id"] for row in rows}),
                 "env_errors": len(rows) - len(scored),
-                "heldout_pass_rate": mean(scored),
+                "heldout_pass_rate": scores.get(f"eval/{dataset}/heldout_acc", mean(scored)),
+                **({"heldout_pass_rate_astra": scores[astra_key]} if astra_key in scores else {}),
                 "passed": int(sum(scored)),
                 "wall_s": round(max(finishes) - started, 1),
             }
@@ -271,11 +288,14 @@ def main() -> None:
              "## 每步", "", "| " + " | ".join(columns) + " |", "|" + "---:|" * len(columns)]
     for row in out_rows:
         lines.append("| " + " | ".join(cell(row[name]) + ("*" if name == "step" and row["in_progress"] else "") for name in columns) + " |")
-    lines += ["", "`*` = 进行中。", "", "## heldout128 评测", "",
-              "| after_step | sessions | env_errors | passed | heldout_pass_rate | wall_s |", "|---:|---:|---:|---:|---:|---:|"]
+    eval_columns = ["dataset", "after_step", "sessions", "env_errors", "passed", "heldout_pass_rate"]
+    if any("heldout_pass_rate_astra" in row for row in eval_rows):
+        eval_columns.append("heldout_pass_rate_astra")
+    eval_columns.append("wall_s")
+    lines += ["", "`*` = 进行中。", "", "## 评测", "",
+              "| " + " | ".join(eval_columns) + " |", "|---|" + "---:|" * (len(eval_columns) - 1)]
     for row in eval_rows:
-        lines.append(f"| {row['after_step']} | {row['sessions']} | {row['env_errors']} | {row['passed']} | "
-                     f"{cell(row['heldout_pass_rate'])} | {row['wall_s']} |")
+        lines.append("| " + " | ".join(cell(row.get(name)) for name in eval_columns) + " |")
     if relax_eval:
         lines += ["", "Relax 自带 eval 标量：", "", "```", json.dumps(relax_eval, ensure_ascii=False), "```"]
     (metrics_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

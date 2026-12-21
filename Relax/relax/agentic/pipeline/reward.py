@@ -147,13 +147,28 @@ class RewardDomain:
         for session_result, session in zip(result, group.sessions, strict=True):
             for export in session.exports:
                 value = session_result[export.name]
+                if isinstance(value, dict):
+                    reward = value["reward"]
+                    if reward is not None:
+                        export.sample.reward = float(reward)
+                        export.sample.metadata["outcome"] = float(reward)
+                    elif "reward" in value:
+                        export.sample.metadata["outcome"] = None
+                    value = value["advantage"]
                 if not isinstance(value, list):
                     export.sample.custom_advantage = float(value)
                     continue
                 expanded = [0.0] * export.sample.response_length
-                for turn_value, (start, end) in zip(value, export.sample.custom_advantage, strict=True):
+                spans = export.sample.custom_advantage
+                for turn_value, (start, end) in zip(value, spans, strict=True):
                     expanded[start:end] = [float(turn_value)] * (end - start)
                 export.sample.custom_advantage = expanded
+                turns = export.sample.metadata.get("agentic_trace", {}).get("turns", ())
+                if len(turns) == len(spans):
+                    export.sample.metadata["turn_advantages"] = [
+                        {"request_id": turn.get("request_id"), "start": start, "end": end, "advantage": expanded[start]}
+                        for turn, (start, end) in zip(turns, spans, strict=True) if start < end
+                    ]
         return True
 
     def finalize_group(self, group: GroupExport) -> GroupExport | None:

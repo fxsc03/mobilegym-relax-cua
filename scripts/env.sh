@@ -55,7 +55,11 @@ if ready "$MOBILEGYM_ENV_URL/" && ready "$cdn_url"; then
     all_ready=1
     IFS=, read -r -a pool_urls <<< "$MOBILEGYM_ENVSERVER_URL"
     for url in "${pool_urls[@]}"; do
-        if ! ready "$url/v1/pool"; then all_ready=0; break; fi
+        if ! health="$(curl --noproxy '*' -fsS --max-time 3 "$url/v1/pool" 2>/dev/null)"; then all_ready=0; break; fi
+        if ! python3 -c 'import json,sys; sys.exit(not json.load(sys.stdin).get("chinese_glyphs"))' <<< "$health"; then
+            echo "Reload the phone fonts with ./cua.sh env-stop and ./cua.sh env-start." >&2
+            exit 1
+        fi
     done
     if [[ "$all_ready" == 1 ]]; then
         echo "MobileGym already ready at $MOBILEGYM_ENV_URL"
@@ -63,11 +67,12 @@ if ready "$MOBILEGYM_ENV_URL/" && ready "$cdn_url"; then
     fi
 fi
 
-python3 - "$MOBILEGYM_GATEWAY_PORT" "$MOBILEGYM_CDN_PORT" "$MOBILEGYM_POOL_PORT" "$MOBILEGYM_POOL_COUNT" <<'PY'
+bash "$CUA_REPO_ROOT/scripts/install-phone-fonts.sh"
+python3 - "$MOBILEGYM_GATEWAY_PORT" "$MOBILEGYM_CDN_PORT" "$MOBILEGYM_POOL_PORT" "$MOBILEGYM_POOL_COUNT" "$MOBILEGYM_POOL_HOST" <<'PY'
 import socket
 import sys
 
-gateway, cdn, pool, shards = map(int, sys.argv[1:])
+gateway, cdn, pool, shards = map(int, sys.argv[1:5])
 ports = [gateway, gateway + 1, cdn, *range(pool, pool + shards)]
 if min(ports) < 1024 or max(ports) > 65535 or len(set(ports)) != len(ports) or shards < 1:
     raise SystemExit("Use distinct unprivileged ports for the gateway, API, CDN and phone pools")
@@ -75,7 +80,7 @@ for port in ports:
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            listener.bind(("127.0.0.1", port))
+            listener.bind((sys.argv[5] if port >= pool and port < pool + shards else "127.0.0.1", port))
         except OSError as error:
             raise SystemExit(f"Port {port} is in use. Stop this environment or change the ports in .cua-env.") from error
 PY
@@ -97,7 +102,7 @@ if ! ready "$MOBILEGYM_ENV_URL/"; then
 fi
 for ((index=0; index<MOBILEGYM_POOL_COUNT; index++)); do
     port=$((MOBILEGYM_POOL_PORT + index))
-    start "pool-$port" "$MOBILEGYM_AGENT_PYTHON" -m envserver.server --port "$port" --env-url "$MOBILEGYM_ENV_URL" \
+    start "pool-$port" "$MOBILEGYM_AGENT_PYTHON" -m envserver.server --host "$MOBILEGYM_POOL_HOST" --port "$port" --env-url "$MOBILEGYM_ENV_URL" \
         --browsers "${MOBILEGYM_POOL_BROWSERS:-4}" --max-sessions "${MOBILEGYM_POOL_SESSIONS:-24}"
 done
 IFS=, read -r -a pool_urls <<< "$MOBILEGYM_ENVSERVER_URL"

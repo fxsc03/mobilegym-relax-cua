@@ -34,8 +34,10 @@ import os
 import time
 import traceback
 import uuid
+import zlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import uvicorn
@@ -49,6 +51,8 @@ from bench_env.hybrid_agent.runtime import HybridAgentRuntime
 from bench_env.hybrid_agent.types import FunctionCall
 from bench_env.hybrid_benchmark.runner import HybridBenchmarkConfig, _configured_env_url
 from bench_env.task.judge import JudgeInput
+
+from . import turn_state
 
 MOBILE_ACTIONS_WITH_UI = {"click", "double_tap", "long_press", "type", "swipe", "drag", "system_button", "open_app"}
 
@@ -70,6 +74,7 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     context_app: str = ""
     context_tools: list[dict[str, Any]] = field(default_factory=list)
+    turn_paths: dict[str, list[str]] = field(default_factory=dict)
 
     def touch(self) -> None:
         self.touched_at = time.monotonic()
@@ -80,6 +85,7 @@ class CreateRequest(BaseModel):
     tool_config: str = HYBRID_MODE
     session_id: str | None = None
     lease_s: float | None = None
+    turn_credit: bool = False
 
 
 class StepRequest(BaseModel):
@@ -88,6 +94,8 @@ class StepRequest(BaseModel):
 
 class VerifyRequest(BaseModel):
     answer: str | None = None
+    repair_evidence: bool = False
+    include_failed_evidence: bool = False
 
 
 def make_task(task_id: str) -> tuple[Any, str]:
@@ -101,7 +109,9 @@ def make_task(task_id: str) -> tuple[Any, str]:
     from bench_env.task.registry import TaskRegistry
 
     config = HybridBenchmarkConfig(env_url=POOL.env_url, model_base_url="", model_name="", suite=task_id.split(".", 1)[0])
-    return TaskRegistry().create_task(task_id), _configured_env_url(config)
+    seed = os.environ.get("MOBILEGYM_OFFICIAL_TASK_SEED")
+    params = {} if not seed else {"_seed": (int(seed) ^ zlib.crc32(f"{task_id}:0".encode())) & 0xFFFFFFFF}
+    return TaskRegistry().create_task(task_id, **params), _configured_env_url(config)
 
 
 class Pool:
@@ -114,6 +124,7 @@ class Pool:
         self.creating = 0
         self.stats = {"created": 0, "closed": 0, "reaped": 0, "create_failed": 0, "steps": 0}
         self._pw = None
+        self.chinese_glyphs = False
         self._browsers: list[Any] = []
         self._next_browser = 0
         self._reaper: asyncio.Task | None = None
@@ -123,7 +134,32 @@ class Pool:
 
         self._pw = await async_playwright().start()
         launch = MobileGymEnv.get_launch_args(True, None, "chromium")
+        runtime = os.environ.get("MOBILEGYM_RUNTIME")
+        if runtime:
+            fontconfig = Path(runtime) / "phone-fonts/fonts.conf"
+            if fontconfig.is_file():
+                launch["env"] = {**os.environ, "FONTCONFIG_FILE": str(fontconfig.resolve())}
         self._browsers = [await self._pw.chromium.launch(**launch) for _ in range(self.n_browsers)]
+        # A missing glyph still has a width. Compare what Chromium actually paints.
+        page = await self._browsers[0].new_page()
+        try:
+            self.chinese_glyphs = await page.evaluate("""() => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 64;
+                const ctx = canvas.getContext('2d');
+                ctx.font = '36px sans-serif';
+                const glyphs = Array.from('中文微信', ch => {
+                    ctx.clearRect(0, 0, 64, 64);
+                    ctx.fillText(ch, 4, 46);
+                    return canvas.toDataURL();
+                });
+                return new Set(glyphs).size === glyphs.length;
+            }""")
+        finally:
+            await page.close()
+        if not self.chinese_glyphs:
+            await self.stop()
+            raise RuntimeError("Chromium rendered duplicate Chinese glyphs. Check the phone pool's fonts.conf.")
         self._reaper = asyncio.create_task(self._reap_forever())
 
     async def stop(self) -> None:
@@ -270,12 +306,23 @@ async def create_session(request: CreateRequest) -> dict[str, Any]:
     async with session.lock:
         obs = await observe(session)
     task = session.task
+    credit_context = {}
+    if request.turn_credit and session.task_id.startswith("om2rl."):
+        paths = turn_state.paths_for(task)
+        if paths:
+            try:
+                credit_context = {"turn_credit": turn_state.context(task, session.init_obs.state, paths)}
+                session.turn_paths = paths
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                turn_state.LOG.warning("Unable to prepare turn credit for %s: %s", session.task_id, error)
     return {
         "sid": session.sid,
         "task": {"task_id": session.task_id, "instruction": task.description, "apps": list(task.apps),
-                 "max_steps": int(task.max_steps or 45), "tool_config": session.tool_config},
+                 "max_steps": int(task.max_steps or 45), "tool_config": session.tool_config,
+                 "instance_seed": getattr(task, "_seed", None)},
         "obs": obs,
         "lease_s": session.lease_s,
+        **credit_context,
     }
 
 
@@ -284,6 +331,7 @@ async def step(sid: str, request: StepRequest) -> dict[str, Any]:
     session = POOL.get(sid)
     call = FunctionCall(name=str(request.call.get("name") or ""), arguments=dict(request.call.get("arguments") or {}))
     async with session.lock:
+        before = await turn_state.capture(session.env, session.turn_paths) if session.turn_paths else None
         try:
             feedback, done, ui_effect = await execute(session, call)
         except Exception as error:  # noqa: BLE001
@@ -291,9 +339,11 @@ async def step(sid: str, request: StepRequest) -> dict[str, Any]:
         session.steps += 1
         POOL.stats["steps"] += 1
         obs = await observe(session)
+        after = await turn_state.capture(session.env, session.turn_paths) if before is not None else None
     session.touch()
     return {"feedback": feedback, "done": done, "obs": {**obs, "ui_effect": ui_effect},
-            "agent_answer": getattr(session.env, "agent_answer", None)}
+            "agent_answer": getattr(session.env, "agent_answer", None),
+            **({"turn_changes": turn_state.changes(before, after)} if after is not None else {})}
 
 
 @app.post("/v1/sessions/{sid}/observe")
@@ -311,6 +361,11 @@ async def verify(sid: str, request: VerifyRequest) -> dict[str, Any]:
         final = replace(final, state=await session.env.get_state(required_apps=list(session.task.apps) or None))
         answer = request.answer if request.answer is not None else getattr(session.env, "agent_answer", None)
         judge = session.task.evaluate(JudgeInput(init_obs=session.init_obs, last_obs=final, answer=answer))
+        proof = {}
+        if (request.repair_evidence and session.task_id.startswith("om2rl.")
+                and not judge.judge_error and (judge.success or request.include_failed_evidence)):
+            from mobilegym_agent.repair import evidence
+            proof["repair_evidence"] = evidence(session.task, session.tool_config, session.init_obs, final, answer, judge)
     session.touch()
     return {
         "reward": 1.0 if judge.success else 0.0,
@@ -322,6 +377,7 @@ async def verify(sid: str, request: VerifyRequest) -> dict[str, Any]:
         "judge_error": getattr(judge, "judge_error", None),
         "steps": session.steps,
         "tool_calls": session.tool_calls,
+        **proof,
     }
 
 
@@ -361,6 +417,8 @@ async def pool_stats() -> dict[str, Any]:
     return {
         "alive": len(sessions),
         "creating": POOL.creating,
+        "official_task_seed": os.environ.get("MOBILEGYM_OFFICIAL_TASK_SEED"),
+        "chinese_glyphs": POOL.chinese_glyphs,
         "busy": sum(session.lock.locked() for session in sessions.values()),
         "max_sessions": POOL.max_sessions,
         "browsers": len(POOL._browsers),

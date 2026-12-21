@@ -1029,6 +1029,7 @@ def _chat_completion_payload(
             }
         ],
         "usage": copy.deepcopy(result["usage"]),
+        **({"relax_request_id": result["request_id"]} if payload.get("relax_return_request_id") is True else {}),
     }
 
 

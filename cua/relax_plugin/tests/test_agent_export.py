@@ -143,3 +143,15 @@ def test_vcs_client_exports_segments_with_one_reward(monkeypatch):
     assert requests[1][4]["content"] == "answer-1<|im_end|>"
     assert all(not m["content"].endswith(agent.IM_END) for m in requests[4] if m["role"] == "assistant")
     assert [m for m in requests[5] if m["role"] == "assistant"][-1]["content"] == "answer-5<|im_end|>"
+
+
+def test_training_budget_override_preserves_evaluation_budget(monkeypatch):
+    from mobilegym_agent.app.agent import _episode_max_steps
+    monkeypatch.setenv("MOBILEGYM_TASK_MAX_STEPS", "55")
+    monkeypatch.setenv("RELAX_ROLLOUT_MODE", "train")
+    for budget in (34, 42, 45, 55):
+        assert _episode_max_steps(budget, 0, None) == 55
+    assert _episode_max_steps(34, 8, None) == 8
+    assert _episode_max_steps(34, 0, 42) == 42
+    monkeypatch.setenv("RELAX_ROLLOUT_MODE", "eval")
+    assert _episode_max_steps(34, 0, None) == 34
