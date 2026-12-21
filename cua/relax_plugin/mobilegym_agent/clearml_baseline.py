@@ -8,7 +8,7 @@ from numbers import Real
 from pathlib import Path
 from statistics import fmean
 
-from mobilegym_agent.rollout_records import read_rollout_row
+from mobilegym_agent.rollout_records import atomic_json, read_rollout_row
 
 
 SCHEMA = Path(__file__).resolve().parents[2] / "configs/train-05-dapo-scalars.json"
@@ -101,8 +101,40 @@ def log_train(rollout_id, args, samples, extra, rollout_time):
     metrics = {f"mobilegym/{k}": v for k, v in values.items()}
     tokens = sum(s.effective_response_length for s in samples)
     if tokens and all(sid in advantages for sid in ids):
-        zero_tokens = sum(s.effective_response_length for s, sid in zip(samples, ids) if advantages[sid] == 0)
+        def _zero_tokens_for_sample(s, sid):
+            adv = getattr(s, "custom_advantage", None)
+            if isinstance(adv, list):
+                mask = getattr(s, "loss_mask", None)
+                if isinstance(mask, list) and len(mask) == len(adv):
+                    return sum(1 for a, m in zip(adv, mask) if m and a == 0)
+                return sum(1 for a in adv if a == 0)
+            return s.effective_response_length if advantages[sid] == 0 else 0
+
+        zero_tokens = sum(_zero_tokens_for_sample(s, sid) for s, sid in zip(samples, ids))
         metrics["train/zero_adv_token_fraction"] = zero_tokens / tokens
+    if os.environ.get("MOBILEGYM_MILESTONE_CREDIT") == "1":
+        mc_groups = [g["milestone_credit"] for g in groups if isinstance(g.get("milestone_credit"), dict)]
+        if mc_groups:
+            tot_succ = sum(m.get("total_succ_turns", 0) for m in mc_groups)
+            tot_fail = sum(m.get("total_fail_turns", 0) for m in mc_groups)
+            pruned = sum(m.get("pruned_succ_turns", 0) for m in mc_groups)
+            shielded = sum(m.get("shielded_fail_turns", 0) for m in mc_groups)
+            try:
+                atomic_json(
+                    run / "milestone_credit/metrics" / f"step-{rollout_id + 1:03d}.json",
+                    {
+                        "groups": len(mc_groups),
+                        "groups_with_milestones": sum(m.get("total_milestones", 0) > 0 for m in mc_groups),
+                        "pruned_succ_turns": pruned,
+                        "total_succ_turns": tot_succ,
+                        "pruned_succ_ratio": round(pruned / tot_succ, 4) if tot_succ else 0.0,
+                        "shielded_fail_turns": shielded,
+                        "total_fail_turns": tot_fail,
+                        "shielded_fail_ratio": round(shielded / tot_fail, 4) if tot_fail else 0.0,
+                    },
+                )
+            except OSError:
+                pass
     if extra is None:
         from relax.utils import tracking_utils
         tracking_utils.log(args, {**metrics, "rollout/step": rollout_id}, step_key="rollout/step")

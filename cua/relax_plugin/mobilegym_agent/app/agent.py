@@ -292,6 +292,8 @@ async def _remote_episode(
 
     phase = time.monotonic()
     turn_credit = getattr(getattr(agent, "llm", None), "turn_credit", False)
+    use_llm_turn_credit = turn_credit and _session_env("MOBILEGYM_TURN_CREDIT") == "1"
+    use_milestone_credit = turn_credit and _session_env("MOBILEGYM_MILESTONE_CREDIT") == "1"
     client_options = {"turn_credit": True} if turn_credit else {}
     async with EnvClient(url, task_id, tool_config, session_id=session_id, **client_options) as episode:
         timings["setup_s"] = time.monotonic() - phase
@@ -303,15 +305,24 @@ async def _remote_episode(
         phase = time.monotonic()
         run_result = None
         collector = None
-        if turn_credit and episode.turn_context is not None:
+        milestone_collector = None
+        if use_llm_turn_credit and episode.turn_context is not None:
             from mobilegym_agent.turn_credit import TurnRecorder
 
             collector = TurnRecorder(episode.task["instruction"], episode.turn_context)
+        if use_milestone_credit:
+            from mobilegym_agent.milestone_credit import MilestoneRecorder
+
+            milestone_collector = MilestoneRecorder(task_id, episode.task.get("apps") or ())
 
         def collect_turn(record, result):
             try:
                 latest = agent.llm.turn_records[-1]
-                collector.record(record, result, latest.get("relax_request_id"))
+                req_id = latest.get("relax_request_id")
+                if collector is not None:
+                    collector.record(record, result, req_id)
+                if milestone_collector is not None:
+                    milestone_collector.record(record, result, req_id)
             except (IndexError, KeyError, TypeError, ValueError) as error:
                 summary["turn_credit_error"] = str(error)[:400]
 
@@ -319,7 +330,7 @@ async def _remote_episode(
             recorder = HybridArtifactRecorder(episode_dir)
             run_result = await run_remote_episode(
                 episode, agent, max_steps, recorder, tool_config,
-                **({"on_step": collect_turn} if collector is not None else {}),
+                **({"on_step": collect_turn} if (collector is not None or milestone_collector is not None) else {}),
             )
             _record_run(summary, run_result)
         except EnvServerError:
@@ -355,6 +366,14 @@ async def _remote_episode(
                 summary["turn_credit_events"] = len(collector.events)
             except OSError as error:
                 summary["turn_credit_error"] = str(error)[:400]
+        if milestone_collector is not None and run_result is not None:
+            try:
+                milestone_collector.finalize(run_result.trace, agent.llm.turn_records)
+                summary["milestone_credit_steps"] = milestone_collector.write(
+                    Path(_session_env("MOBILEGYM_RUN_DIR")) / "milestone_credit/evidence" / f"{session_id}.json"
+                )
+            except OSError as error:
+                summary["milestone_credit_error"] = str(error)[:400]
         if eval_state is not None and not verdict["judge_error"]:
             from mobilegym_agent.heldout_astra import write_state
             try:
@@ -373,7 +392,11 @@ async def run_session(metadata: dict[str, Any], workdir: Path, session_id: str) 
     envserver_url = _session_env("MOBILEGYM_ENVSERVER_URL")
 
     llm = RelaxLLMClient(
-        turn_credit=_session_env("MOBILEGYM_TURN_CREDIT") == "1" and not evaluation_only
+        turn_credit=(
+            _session_env("MOBILEGYM_TURN_CREDIT") == "1"
+            or _session_env("MOBILEGYM_MILESTONE_CREDIT") == "1"
+        )
+        and not evaluation_only
         and _session_env("RELAX_ROLLOUT_MODE") == "train",
         base_url=os.environ["OPENAI_BASE_URL"],
         api_key=os.environ.get("OPENAI_API_KEY", ""),

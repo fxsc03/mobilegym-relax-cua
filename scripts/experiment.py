@@ -56,6 +56,10 @@ def prepare(args, run_dir):
             or args.native_verifier_repair or args.structured_verifier_repair
             or args.structured_local_verifier_repair):
         args.group_verifier_repair = True
+    if args.turn_credit and args.milestone_credit:
+        raise ValueError("Choose either --turn-credit or --milestone-credit")
+    if args.milestone_credit and args.eval_only:
+        raise ValueError("--milestone-credit is only used during training")
     if args.turn_credit and (args.eval_only or not (
         args.grounded_verifier_repair or args.direct_verifier_repair or args.native_verifier_repair
         or args.structured_verifier_repair or args.structured_local_verifier_repair
@@ -188,6 +192,7 @@ def prepare(args, run_dir):
             **({"structured_verifier_repair": True} if args.structured_verifier_repair else {}),
             **({"structured_local_verifier_repair": True} if args.structured_local_verifier_repair else {}),
             **({"turn_credit": True} if args.turn_credit else {}),
+            **({"milestone_credit": True} if args.milestone_credit else {}),
             "max_steps": args.max_steps, "task_max_steps": args.task_max_steps, "tool_config": args.tool_config, "eval_interval": args.eval_interval,
             "eval_samples": eval_samples, "eval_before_train": eval_before_train,
             "verifier_repair": args.verifier_repair or args.verifier_goal_audit or args.group_verifier_repair,
@@ -230,6 +235,7 @@ def launch(run, run_dir):
         "MOBILEGYM_GOAL_AUDIT": str(int(config.get("verifier_goal_audit", False))),
         "MOBILEGYM_GROUP_REPAIR": str(int(config.get("group_verifier_repair", False))),
         "MOBILEGYM_TURN_CREDIT": str(int(config.get("turn_credit", False))),
+        "MOBILEGYM_MILESTONE_CREDIT": str(int(config.get("milestone_credit", False))),
         "MOBILEGYM_GROUNDED_REPAIR": (
             "structured-local" if config.get("structured_local_verifier_repair")
             else "structured" if config.get("structured_verifier_repair")
@@ -291,6 +297,8 @@ def main():
     plan.add_argument("--candidate-groups", type=positive, help="concurrent candidate groups before DAPO filtering")
     plan.add_argument("--repair-gpu", type=int, help="local GPU index shared with a synchronous training run")
     plan.add_argument("--turn-credit", action="store_true", help="apply frozen 9B turn-level credit during training")
+    plan.add_argument("--milestone-credit", action="store_true",
+                      help="apply group repaired-success milestone segment shielding and zero-diff loop pruning")
     plan.add_argument("--save-at-eval", action="store_true", help="keep each evaluation checkpoint and the final checkpoint")
     plan.add_argument("--samples", type=positive, default=8)
     plan.add_argument("--passrate-ema", action="store_true", help="sample the complete training pool by EMA and filter zero-advantage groups")
